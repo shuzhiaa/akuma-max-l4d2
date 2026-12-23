@@ -1,0 +1,58 @@
+# Windows 构建与启动
+
+## 使用成品
+
+把 `AkumaMax-0.1.1-Windows-x64.zip` 全部解压，再打开 `AkumaMax\AkumaMax.exe`。第一次正常启动会显示作者与使用须知，关闭后仍可从主界面重新打开。不要只复制 exe：同级 `_internal` 提供 Python 与 Tcl/Tk。无需另装 Python，也不用管理员权限。此为未签名的本地构建，SHA-256 校验值不能证明发布者身份。不要为运行本项目关闭 Windows 安全防护。
+
+## 从源码启动
+
+需要 **Python 3.11 或更新版本，含 tkinter 和 Tcl/Tk**。解压 `AkumaMax-0.1.1-source.zip` 后进入 `AkumaMax-source`，双击 `start.cmd`。也可以在项目根目录运行：
+
+```powershell
+py -3 -m akuma_max
+py -3 -m unittest discover -s tests -v
+```
+
+源码包不含 CPython、Tcl/Tk 或第三方打包工具。它包含应用模块、自动化测试、构建脚本及明确列入的文档；不会通过递归压缩整个工作目录来收集文件。
+
+## 离线构建
+
+目标系统是 Windows 10/11 x64。在本项目根目录使用安装了 Tcl/Tk、HTML 文档和下列打包工具的 Windows x64 Python。脚本**不联网、不调用 pip 安装任何东西**。在本机验证使用的是 python.org CPython 3.12.10 x64，PyInstaller 6.22.3、pyinstaller-hooks-contrib 2026.11、altgraph 0.17.5、packaging 26.3、pefile 2024.8.26、pywin32-ctypes 0.2.3、setuptools 78.1.0。这里列出的是此次构建环境，不是要求将日常 Python 降级。冻结版要求上述 CPython 小版本（UCD 15.0 / OpenSSL 3.0.16），因为额外许可声明与它匹配；升级 Python 时须一并审阅许可清单。不同工具版本或架构不能假定有相同的哈希值。
+
+```powershell
+# 构建、在独立临时设置目录中做离屏启动检查、再从头构建一次并逐文件比较：
+py -3.12 -I -B tools\build_windows.py --verify-rebuild
+
+# 只输出源码，不需 PyInstaller：
+py -3 -I -B tools\build_windows.py --source-only
+
+# 验证但不输出成品，例如检查开发中的快照：
+py -3.12 -I -B tools\build_windows.py --check-only
+```
+
+如果缺少工具或对应许可文件，优先使用源码启动，不要把未验证的 exe 当作可分发成品。可在自己选择、信任的构建环境中单独准备依赖；本脚本只使用已安装的发行包记录和匹配的 CPython 组件。它不会寻找、调用或复制任何旧版应用。
+
+### 输出及验证
+
+默认写入由应用版本决定的目录（此版为 `dist\v0.1.1\`）：
+
+- `AkumaMax\AkumaMax.exe`：本地即可启动的程序，必须保留整个文件夹。
+- `AkumaMax-0.1.1-Windows-x64.zip`：与上面文件夹内容相同的便携包。
+- `AkumaMax-0.1.1-source.zip`：独立源码与测试，带 `start.cmd`。
+- `SHA256SUMS.txt`：上述两个压缩包和 exe 的 SHA-256；源码包另有同名 `.sha256` 文件。应用文件夹中的 `FILES.sha256` 可逐个核验内部文件。
+
+```powershell
+Get-FileHash .\dist\v0.1.1\AkumaMax-0.1.1-Windows-x64.zip -Algorithm SHA256
+Get-FileHash .\dist\v0.1.1\AkumaMax\AkumaMax.exe -Algorithm SHA256
+Get-Content .\dist\v0.1.1\SHA256SUMS.txt
+```
+
+默认不会覆盖现有的不同内容。需保留上一版并输出新版时，加 `--label v2` 写入 `dist\v2\`。生产发布前请在目标 Windows 版本和最小权限账户上另行验证；本机离屏验证不能代替异机、真实游戏或真实联网验收。
+
+### 隔离、可重复性和许可
+
+- 输入只取新项目的 Python 模块、测试和指定文档。个人设置、日志、缓存、游戏/Steam 数据、API 密钥、Git 历史、`build/` 和 `dist/` 不作为打包输入。
+- 临时 venv 不带系统 site-packages，仅从安装记录拷入上述七个构建工具。构建进程使用临时 HOME/APPDATA/TEMP、限定 PATH、固定哈希顺序和固定的归档时间戳。不执行旧项目，不收集用户目录。
+- PyInstaller 使用 **onedir、windowed、无 UPX**；Windows 自带的 API-set/UCRT 转发 DLL 不随项目重复分发。冻结后通过真正的 exe 运行 `--smoke-test --data-dir ... --smoke-report ...`：在临时资料目录中创建隐藏的 Tk 窗口、装入页面、检查报告和退出码，不启动游戏。ZIP 还会在生成后对比每个条目的来源、字节和 CRC。
+- `--verify-rebuild` 使用不同的构建目录做两次干净的冻结并逐文件对照（包括 exe）；再对两份独立生成的 Windows ZIP 比对哈希。ZIP 的条目顺序、时间及权限固定。只对实际验证的同一来源/工具链作可重复性承诺，不保证不同 CPython 构建、Windows 版本或压缩器的二进制相同。
+- `AKUMA-MAX-BUILD.json` 记录应用版本、来源摘要、工具版本及实际 native 文件清单。`RUNTIME-NOTICES.md` 说明第三方组件，Windows 包自带对应的许可文件。本项目原创新代码按根目录 `LICENSE` 中的 MIT 许可；这不改变任何第三方运行时自身的条款。
