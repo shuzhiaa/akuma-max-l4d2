@@ -141,7 +141,9 @@ class DesktopInteractionTests(unittest.TestCase):
             page.address.set(addr)
             page.query(page.address.get())
             self.wait_jobs()
-            fetch.assert_called_once_with(addr)
+            fetch.assert_called_once()
+            self.assertEqual(fetch.call_args.args, (addr,))
+            self.assertIsInstance(fetch.call_args.kwargs["cancel_event"], threading.Event)
         self.assertEqual(len(page.table.lookup), 1)
         self.assertEqual(page.table.lookup["0"]["people"], "2 / 4")
         page.minp.set("3"); page.apply_filter()
@@ -158,7 +160,9 @@ class DesktopInteractionTests(unittest.TestCase):
                 "players":2,"capacity":4,"tags":"","source":"srcdslist","ping_ms":None}
         with patch("akuma_max.servers.community_servers", return_value=[item]) as directory, patch("akuma_max.servers.query_server") as udp:
             page.community(); self.wait_jobs()
-            directory.assert_called_once_with("campaign")
+            directory.assert_called_once()
+            self.assertEqual(directory.call_args.args, ("campaign",))
+            self.assertIsInstance(directory.call_args.kwargs["cancel_event"], threading.Event)
             udp.assert_not_called()
         self.assertEqual(page.table.lookup["0"]["ping"], "未测")
         self.assertEqual(page.table.lookup["0"]["origin"], "社区快照")

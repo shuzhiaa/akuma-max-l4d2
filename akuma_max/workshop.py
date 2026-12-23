@@ -26,13 +26,47 @@ _DETAILS = _API + "/ISteamRemoteStorage/GetPublishedFileDetails/v1/"
 _COLLECTION = _API + "/ISteamRemoteStorage/GetCollectionDetails/v1/"
 _SEARCH = _API + "/IPublishedFileService/QueryFiles/v1/"
 _WEB = "https://steamcommunity.com"
-# Deliberate subset of the actual L4D2 Workshop facets (English values; Chinese help text).
-# The stand-alone library's finer archive-content taxonomy is never used for a Steam query.
-STEAM_TAGS = {
-    "Campaigns": "战役", "Survivors": "幸存者", "Weapons": "武器", "Items": "物品",
-    "Sounds": "声音", "Scripts": "脚本", "UI": "界面", "Miscellaneous": "杂项",
-    "Models": "模型", "Textures": "贴图",
+# Snapshot of the selectable facets on Valve's L4D2 item browse page (2026-12-23):
+# https://steamcommunity.com/workshop/browse/?appid=550&l=english
+# Chinese captions are local UI text. Group headings are navigation, not implicit
+# requirements: choosing Shotgun does not add the separate Game Content -> Weapons tag.
+_FACET_TABLE = (
+    ("Survivors", "幸存者", (
+        ("Survivors", "幸存者"), ("Bill", "比尔"), ("Francis", "弗朗西斯"), ("Louis", "路易斯"),
+        ("Zoey", "佐伊"), ("Coach", "教练"), ("Ellis", "埃利斯"), ("Nick", "尼克"),
+        ("Rochelle", "罗谢尔"),
+    )),
+    ("Infected", "感染者", (
+        ("Common Infected", "普通感染者"), ("Special Infected", "特殊感染者"), ("Boomer", "呕吐者"),
+        ("Charger", "冲锋者"), ("Hunter", "猎人"), ("Jockey", "骑师"), ("Smoker", "烟鬼"),
+        ("Spitter", "喷吐者"), ("Tank", "坦克"), ("Witch", "女巫"),
+    )),
+    ("Game Content", "游戏内容", (
+        ("Campaigns", "战役"), ("Weapons", "武器"), ("Items", "物品"), ("Sounds", "声音"),
+        ("Scripts", "脚本"), ("UI", "界面"), ("Miscellaneous", "杂项"), ("Models", "模型"),
+        ("Textures", "贴图"),
+    )),
+    ("Game Modes", "游戏模式", (
+        ("Single Player", "单人游戏"), ("Co-op", "合作模式"), ("Versus", "对抗模式"),
+        ("Scavenge", "清道夫模式"), ("Survival", "生存模式"), ("Realism", "写实模式"),
+        ("Realism Versus", "写实对抗"), ("Mutations", "突变模式"),
+    )),
+    ("Weapons", "武器", (
+        ("Grenade Launcher", "榴弹发射器"), ("M60", "M60 机枪"), ("Melee", "近战武器"),
+        ("Pistol", "手枪"), ("Rifle", "步枪"), ("Shotgun", "霰弹枪"), ("SMG", "冲锋枪"),
+        ("Sniper", "狙击步枪"), ("Throwable", "投掷物"),
+    )),
+    ("Items", "物品", (
+        ("Adrenaline", "肾上腺素"), ("Defibrillator", "除颤器"), ("Medkit", "急救包"),
+        ("Pills", "止痛药"), ("Other", "其他"),
+    )),
+)
+STEAM_TAG_GROUPS = {
+    group: tuple(leaf for leaf, _ in entries) for group, _, entries in _FACET_TABLE
 }
+STEAM_GROUP_LABELS = {group: caption for group, caption, _ in _FACET_TABLE}
+STEAM_TAGS = {leaf: label for _, _, entries in _FACET_TABLE for leaf, label in entries}
+_VALID_TAGS = frozenset(STEAM_TAGS)
 SORTS = {"default": "默认（关键词相关度／本周热门）", "recent": "最新发布",
          "updated": "最近更新", "subscribers": "累计订阅人数"}
 _SORT_ARGS = {"recent": ("mostrecent", 1), "updated": ("lastupdated", 21),
@@ -126,30 +160,45 @@ def _query_text(query: str) -> str:
     return query
 
 
-def _filters(collections: bool, tag: str, sort: str) -> None:
-    if not isinstance(tag, str) or (tag and tag not in STEAM_TAGS):
-        raise WorkshopInputError("请选择列表中的 Steam 官方标签；精细分类仅用于本地 MOD 库。")
-    if collections and tag:
-        raise WorkshopInputError("合集搜索不按其中成员的标签筛选，请先选「全部」标签。")
+def _filters(collections: bool, tag: str, tags: list[str] | tuple[str, ...],
+             sort: str) -> tuple[str, ...]:
+    """Validate the UI's explicit leaves once for both the web and native requests."""
     if not isinstance(sort, str) or sort not in SORTS:
         raise WorkshopInputError("请选择受支持的 Steam 排序。")
+    if not isinstance(tag, str) or not isinstance(tags, (list, tuple)):
+        raise WorkshopInputError("单标签请用 tag，多标签请用 tags 列表或元组。")
+    if tag and tags:
+        raise WorkshopInputError("不能同时指定 tag 和 tags。")
+    chosen = (tag,) if tag else tags
+    if collections and chosen:
+        raise WorkshopInputError("合集搜索不按其中成员的标签筛选，请先清空项目标签。")
+    if len(chosen) > 256:
+        raise WorkshopInputError("一次最多接收 256 个标签值（包含重复项），请重新选择。")
+    unique: dict[str, None] = {}
+    for leaf in chosen:
+        if not isinstance(leaf, str) or leaf not in _VALID_TAGS:
+            raise WorkshopInputError("请选择列表中的 Steam 官方标签；分组标题或中文译名不能代替英文标签值。")
+        unique[leaf] = None
+    return tuple(unique)
 
 
-def browse_url(query: str = "", collections: bool = False, *, tag: str = "", sort: str = "default") -> str:
-    """Official website search. No key. Tag matches a Steam facet, never a guessed keyword."""
+def browse_url(query: str = "", collections: bool = False, *, tag: str = "",
+               tags: list[str] | tuple[str, ...] = (), sort: str = "default") -> str:
+    """Build an official website search. No key. An empty selection means no tag filter."""
     query = _query_text(query)
-    _filters(collections, tag, sort)
-    params = {"appid": str(APP_ID), "section": "collections" if collections else "readytouseitems",
-              "l": "schinese"}
+    selected = _filters(collections, tag, tags, sort)
+    params: dict[str, str | tuple[str, ...]] = {
+        "appid": str(APP_ID), "section": "collections" if collections else "readytouseitems", "l": "schinese",
+    }
     if query:
         params["searchtext"] = query
     if sort != "default":
         params["browsesort"] = _SORT_ARGS[sort][0]
     elif query:
         params["browsesort"] = "textsearch"
-    if tag:
-        params["requiredtags[]"] = tag
-    return _WEB + "/workshop/browse/?" + urlencode(params)
+    if selected:
+        params["requiredtags[]"] = selected
+    return _WEB + "/workshop/browse/?" + urlencode(params, doseq=True)
 
 
 def _bad_reply() -> WorkshopError:
@@ -389,14 +438,15 @@ def get_collection(item_id: str) -> list[dict]:
     return _details(sorted(members, key=members.get), deadline)
 
 
-def search_items(query: str, collections: bool = False, *, tag: str = "", sort: str = "default") -> list[dict]:
+def search_items(query: str, collections: bool = False, *, tag: str = "",
+                 tags: list[str] | tuple[str, ...] = (), sort: str = "default") -> list[dict]:
     """First page (up to 30); requires the user's own Steam Web API user key in KEY_ENV.
 
     No saved keys or publisher credentials. Only QueryFiles receives the key, over TLS
     in a non-redirected header; the public details requests intentionally receive none.
     """
     query = _query_text(query)
-    _filters(collections, tag, sort)
+    selected = _filters(collections, tag, tags, sort)
     key = os.environ.get(KEY_ENV, "").strip()
     if not key:
         raise WorkshopError(f"应用内搜索需要你自己的 Steam Web API 用户密钥（环境变量 {KEY_ENV}）。网页搜索免密钥。")
@@ -408,8 +458,8 @@ def search_items(query: str, collections: bool = False, *, tag: str = "", sort: 
                "search_text": query, "ids_only": False, "return_short_description": False}
     if ranking == 3:
         options["days"] = 7
-    if tag:
-        options["requiredtags"] = [tag]
+    if selected:
+        options["requiredtags"] = list(selected)
         options["match_all_tags"] = True
     deadline = monotonic() + 25
     reply = _request(_SEARCH, {"input_json": json.dumps(options, ensure_ascii=False)}, deadline, key=key)

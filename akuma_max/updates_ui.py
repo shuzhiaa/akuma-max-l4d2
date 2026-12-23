@@ -38,7 +38,7 @@ class UpdatesPage(Page):
         self.transfer=tk.StringVar(app.root,value="等待操作")
         head=row(self.frame)
         label(head,f"本机版本  {__version__}",size=13,bold=True).pack(side="left")
-        label(head,"稳定版  /  GitHub Releases",color=ACCENT,size=9).pack(side="left",padx=12)
+        label(head,"发布渠道  /  本项目 GitHub Releases",color=ACCENT,size=9).pack(side="left",padx=12)
         hint(self.frame,"只检查 shuzhiaa/akuma-max-l4d2 的官方发行版。不使用第三方下载节点，不需要 GitHub 账号或令牌。",pady=(5,8))
         bar=row(self.frame)
         self.check_button=button(bar,"检查官方更新",self.check,primary=True)

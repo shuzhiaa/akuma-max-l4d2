@@ -2,31 +2,37 @@
 
 Akuma Max 是面向 Windows 的《求生之路 2》（Left 4 Dead 2）社区工具，提供服务器查询、Steam 创意工坊浏览、本地模组分类和章节预览图管理。程序启动时不需要登录，不连接网络，也不扫描游戏目录。
 
-**当前版本：** 0.2.0　·　**平台：** Windows x64　·　**作者：树枝哥A（B站）**
+**正式版：v0.2.1**　·　**平台：** Windows x64　·　**作者：树枝哥A（B站）**
 
-[一键下载 Windows 版（解压即用）](https://github.com/shuzhiaa/akuma-max-l4d2/releases/download/v0.2.0/AkumaMax-0.2.0-Windows-x64.zip) · [版本记录](https://github.com/shuzhiaa/akuma-max-l4d2/releases)
+想直接使用，请下载 Windows 便携包；想修改或自行打包，请从 [v0.2.1 源码](https://github.com/shuzhiaa/akuma-max-l4d2/tree/v0.2.1) 开始。两者对应同一版独立工程，不含个人配置、游戏或模组。
+
+[一键下载 Windows 版（解压即用）](https://github.com/shuzhiaa/akuma-max-l4d2/releases/download/v0.2.1/AkumaMax-0.2.1-Windows-x64.zip) · [版本记录](https://github.com/shuzhiaa/akuma-max-l4d2/releases)
 
 ![Akuma Max 主界面](docs/workspace.png)
 
 ## 运行便携版
 
-1. 下载 Windows x64 便携包，将 ZIP **完整解压**至可写目录。
+1. 下载 `AkumaMax-0.2.1-Windows-x64.zip`，将它**完整解压**到可写目录。
 2. 保留 `AkumaMax.exe` 同级的 `_internal` 目录及许可文件，双击 `AkumaMax.exe` 启动。无需另行安装 Python。
 3. 首次启动时请阅读使用须知。关闭后，可在侧栏「关于与使用须知」中重新查看。
 
-下载链接仅用于获取便携包，不会自动安装或运行。通过浏览器下载时，可使用 [SHA256SUMS.txt](https://github.com/shuzhiaa/akuma-max-l4d2/releases/download/v0.2.0/SHA256SUMS.txt) 核对文件。校验值用于确认文件与本次发行一致，不等同于发布者签名。
+点击下载不会自动安装或运行。浏览器下载完成后，可用 [v0.2.1 校验清单 SHA256SUMS.txt](https://github.com/shuzhiaa/akuma-max-l4d2/releases/download/v0.2.1/SHA256SUMS.txt) 核对 ZIP。SHA-256 用于确认文件与本次发行一致，不等同于发布者签名。
 
 ## 功能说明
 
-### 服务器查询
+### 联机大厅
 
 「载入房间」从 [srcdslist 社区目录](https://srcdslist.com/api) 读取服务器快照。可按人数筛选，并用屏蔽词匹配服务器名称、地图及标签。该筛选可排除符合规则的 RPG 房间，但不能识别全部 RPG 服务器。
+
+输入和点按先在本机反馈；网络查询在后台运行，重复请求可识别，已取消或被新选择取代的结果不会覆盖当前视图。可选「有空位」只保留近期已响应、人数/容量已知、明确无需密码且有余位的观测；它不是入服保证。RPG 标记只说明名称或标签出现已知线索。
+
+在大厅点「查看 Steam 好友动态」会将[官方 Steam 好友与聊天](https://steamcommunity.com/chat/)交给浏览器。程序不读取联系人或密码，也不声称能在应用内看到所有好友正在玩的游戏；可见范围由 Steam 登录和好友的隐私设置决定。此独立工程没有房间守卫、自动监控或防火墙模块。
 
 该目录并非 Valve 官方的完整服务器列表，快照通常约五分钟更新一次；服务器报告的人数可能包含机器人。「查询所选」测量本机至所选查询端口的往返时间，不代表持续的游戏内延迟。查询端口可能与连接端口不同；Steam「同 IP」查询仅适用于指定的公网 IPv4 地址。
 
 ### 创意工坊与中文内容
 
-[Steam 创意工坊](https://steamcommunity.com/workshop/browse/?appid=550) 支持关键词、标签和排序浏览。Akuma Max 采用其中 10 个筛选标签：Campaigns、Survivors、Weapons、Items、Sounds、Scripts、UI、Miscellaneous、Models、Textures。合集的标签不视为各成员的标签。应用内关键词搜索需要用户自行配置 `STEAM_WEB_API_KEY`；按物品 ID 或官方链接读取公开物品、可访问的合集，无需密钥。订阅、下载和安装由 Steam 客户端处理。
+[Steam 创意工坊](https://steamcommunity.com/workshop/browse/?appid=550) 支持关键词、标签和排序浏览。0.2.1 对应本次核实的 **6 个官方分组、50 个可筛选标签**。先选中文分组，再选显示中文与 Steam 英文原值的标签。例如在「武器」组选择「霰弹枪（Shotgun）」，发给 Steam 的是 `Shotgun`；不会自行细分成社区枪械绰号。分组名只用于导航；如果想按整个武器类别检索，可在「游戏内容」组明确选择「武器（Weapons）」。可跨组选多个标签，展开「已选标签」可移除一项，也能一键清空。合集的标签不视为各成员的标签。应用内关键词搜索需要用户自行配置 `STEAM_WEB_API_KEY`；按物品 ID 或官方链接读取公开物品、可访问的合集，无需密钥。订阅、下载和安装由 Steam 客户端处理。
 
 作品详情始终保留原文，并分别注明中文内容的来源：
 
@@ -74,7 +80,7 @@ Akuma Max 是面向 Windows 的《求生之路 2》（Left 4 Dead 2）社区工�
 ## 配置与数据
 
 - **密钥：** 除应用内工坊关键词搜索和在线翻译外，无需配置服务密钥。可选 [DeepL API](https://developers.deepl.com/docs/getting-started/auth) 使用当前进程的 `DEEPL_AUTH_KEY`，按密钥类型选择官方 Free 或 Pro 接口；`AKUMA_DEEPL_ENDPOINT` 只接受这两种官方端点。请求计入用户自己的服务额度，可能产生费用。请勿向项目维护者提供密钥。
-- **本地存储：** 设置和备份默认位于程序旁的 `user-data/`，可通过 `--data-dir <目录>` 指定其他位置。关闭使用须知时仅记录须知修订版本，不覆盖一般设置。0.2.0 更新了翻译与软件更新说明，已有用户也会收到一次新版提示。
+- **本地存储：** 设置和备份默认位于程序旁的 `user-data/`，可通过 `--data-dir <目录>` 指定其他位置。关闭使用须知时仅记录须知修订版本，不覆盖一般设置。从 0.2.0 升级到 0.2.1 不会仅因补丁版本更新就要求再次确认未变的须知。
 - **网络访问：** 启动时不检查更新。程序不会上传游戏文件、背景图片、备份或本地路径，不内置第三方代理或下载镜像。外部服务是否可用，取决于服务状态与用户网络环境。
 
 ![关于与使用须知](docs/first-run.png)
@@ -98,10 +104,12 @@ python -B -m akuma_max --smoke-test
 
 ## 许可与项目关系
 
-© 2026 树枝哥A（shuzhiaa）。本仓库原创程序、测试与文档采用 [MIT 许可证](LICENSE)。便携版所含 Python、Tcl/Tk 和 Windows 运行库等组件保留各自许可，详见[运行时许可说明](docs/RUNTIME-NOTICES.md)。本项目的 MIT 许可不适用于游戏、创意工坊作品或上述第三方项目的代码及美术资源。
+© 2026 树枝哥A（shuzhiaa）。本仓库原创程序、测试与文档采用 [MIT 许可证](LICENSE)。便携版所含 Python、Tcl/Tk 和 Windows 运行库等组件保留各自许可，详见[运行时许可说明](docs/RUNTIME-NOTICES.md)。本项目的 MIT 许可不适用于游戏、创意工坊作品或上述第三方项目的代码及美术资源。 可按 MIT 条款修改、构建、再分发本工程原创部分，须保留版权和许可声明；这不是对第三方内容的独占权。
 
 Akuma Max 为独立开发的非官方工具，与 Valve、GitHub、DeepL 及所列第三方项目无隶属或合作关系。
 
-## 下载本版
+## 下载 Akuma Max v0.2.1
 
-[一键下载 Windows 版（解压即用）](https://github.com/shuzhiaa/akuma-max-l4d2/releases/download/v0.2.0/AkumaMax-0.2.0-Windows-x64.zip)
+[v0.2.1 发布页](https://github.com/shuzhiaa/akuma-max-l4d2/releases/tag/v0.2.1) 提供 Windows 便携包、校验清单和对应版本的源码入口。
+
+[一键下载 Windows 版（解压即用）](https://github.com/shuzhiaa/akuma-max-l4d2/releases/download/v0.2.1/AkumaMax-0.2.1-Windows-x64.zip)

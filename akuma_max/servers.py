@@ -14,7 +14,6 @@ import http.client
 import ipaddress
 import json
 import math
-import queue
 import re
 import socket
 import struct
@@ -22,6 +21,7 @@ import threading
 import time
 import unicodedata
 import zlib
+from collections import OrderedDict
 from collections.abc import Iterable, Mapping
 from urllib.error import HTTPError
 from urllib.parse import urlencode
@@ -30,6 +30,26 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 class ServerQueryError(OSError):
     """The chosen server or directory could not supply a usable reply."""
+
+
+class QueryCancelled(ServerQueryError):
+    """The caller no longer wants the result. Recognized by the work queue."""
+    code = "cancelled"
+
+
+class QueryTimeout(ServerQueryError):
+    code = "timeout"
+
+
+class QueryBusy(ServerQueryError):
+    code = "busy"
+
+
+# A cooperative wait slice, not a network retry interval. It never resends traffic.
+_CANCEL_SLICE = 0.05
+_PROBE_LOCK = threading.Lock()
+_probe_active = {}
+_probe_recent = OrderedDict()
 
 
 _SIMPLE = b"\xff\xff\xff\xff"
@@ -148,36 +168,57 @@ def _remaining(deadline):
     return seconds
 
 
-def _bounded(work, deadline, slots):
-    # OS DNS may outlive the caller. Cap lingering daemon workers and never join
-    # them on application exit. A late result cannot start a later UDP query.
+def _check_cancel(cancel_event):
+    if cancel_event is not None and cancel_event.is_set():
+        raise QueryCancelled("查询已取消。")
+
+
+def _wait(signal, deadline, cancel_event):
+    while True:
+        _check_cancel(cancel_event)
+        left = _remaining(deadline)
+        if signal.is_set():
+            return
+        if signal.wait(left if cancel_event is None else min(left, _CANCEL_SLICE)):
+            _check_cancel(cancel_event)
+            _remaining(deadline)
+            return
+
+
+def _bounded(work, deadline, slots, cancel_event=None):
+    # An OS resolver or TLS handshake cannot always be interrupted. Bound the
+    # wait and concurrent workers; canceled clients never apply their late results.
+    _check_cancel(cancel_event)
+    _remaining(deadline)
     if not slots.acquire(blocking=False):
-        raise ServerQueryError("其他查询正在进行，请稍后重试。")
-    result = queue.Queue(maxsize=1)
+        raise QueryBusy("其他查询正在进行，请稍后重试。")
+    complete = threading.Event()
+    result = []
 
     def run():
         try:
-            result.put((True, work()))
+            _check_cancel(cancel_event)
+            _remaining(deadline)
+            result.append((True, work()))
         except Exception as exc:
-            result.put((False, exc))
+            result.append((False, exc))
         finally:
             slots.release()
+            complete.set()
 
     try:
         threading.Thread(target=run, name="akuma-network", daemon=True).start()
     except RuntimeError:
         slots.release()
         raise ServerQueryError("无法启动网络查询。") from None
-    try:
-        ok, value = result.get(timeout=_remaining(deadline))
-    except queue.Empty:
-        raise TimeoutError from None
+    _wait(complete, deadline, cancel_event)
+    ok, value = result[0]
     if not ok:
         raise value
     return value
 
 
-def _resolve(host, port, deadline):
+def _resolve(host, port, deadline, cancel_event=None):
     try:
         ip = ipaddress.ip_address(host)
     except ValueError:
@@ -185,7 +226,7 @@ def _resolve(host, port, deadline):
             return socket.getaddrinfo(host, port, type=socket.SOCK_DGRAM,
                                       proto=socket.IPPROTO_UDP)
 
-        rows = _bounded(lookup, deadline, _DNS_SLOTS)
+        rows = _bounded(lookup, deadline, _DNS_SLOTS, cancel_event)
         # Source servers generally listen on IPv4. Contact only one address,
         # and only the numeric peer already returned by the operating system.
         for family in (socket.AF_INET, socket.AF_INET6):
@@ -198,18 +239,30 @@ def _resolve(host, port, deadline):
     return socket.AF_INET6, (host, port, 0, 0)
 
 
-def _recv(sock, deadline):
-    sock.settimeout(_remaining(deadline))
-    return sock.recv(65535)
+def _recv(sock, deadline, cancel_event=None):
+    while True:
+        _check_cancel(cancel_event)
+        left = _remaining(deadline)
+        whole = cancel_event is None or left <= _CANCEL_SLICE
+        sock.settimeout(left if whole else _CANCEL_SLICE)
+        try:
+            packet = sock.recv(65535)
+        except TimeoutError:
+            if whole:
+                raise
+            continue
+        _check_cancel(cancel_event)
+        _remaining(deadline)
+        return packet
 
 
 def _invalid():
     return ServerQueryError("服务器返回了无效或不受支持的 Source 查询数据。")
 
 
-def _message(sock, deadline):
-    packet = _recv(sock, deadline)
-    received = time.monotonic()
+def _message(sock, deadline, cancel_event=None):
+    packet = _recv(sock, deadline, cancel_event)
+    received = time.perf_counter_ns()
     if packet.startswith(_SIMPLE):
         return packet[4:], received
     pieces = {}
@@ -259,7 +312,7 @@ def _message(sock, deadline):
                     raise _invalid()
             # Modern Source responses can enclose the normal four-byte header.
             return payload.removeprefix(_SIMPLE), received
-        packet = _recv(sock, deadline)
+        packet = _recv(sock, deadline, cancel_event)
     raise _invalid()
 
 
@@ -289,7 +342,7 @@ class _Reader:
         return "".join(c for c in text if not unicodedata.category(c).startswith("C"))[:display_limit]
 
 
-def _server_info(payload, host, port, latency):
+def _server_info(payload, host, port, latency_us):
     r = _Reader(payload)
     if r.read(1) != b"I":
         raise _invalid()
@@ -299,7 +352,7 @@ def _server_info(payload, host, port, latency):
     r.string()  # display title
     app_id = r.number(2)
     players, capacity, bots = r.read(3)
-    r.read(4)  # type, OS, password flag, secure flag
+    _, _, visibility, _ = r.read(4)  # type, OS, password flag, secure flag
     r.string()  # version
     flags = r.number(1) if r.offset < len(payload) else 0
     advertised_port = r.number(2) if flags & 0x80 else 0
@@ -318,62 +371,212 @@ def _server_info(payload, host, port, latency):
     if app_id != _APP:
         raise ServerQueryError("此地址未报告为《求生之路 2》服务器（AppID 550）。")
     return {"address": _endpoint(host, port), "name": name, "map": map_name,
-            "players": players, "capacity": capacity, "bots": bots, "ping_ms": latency,
+            "players": players, "capacity": capacity, "bots": bots,
+            "ping_us": latency_us, "ping_ms": (latency_us + 500) // 1000,
+            "source": "a2s", "sample_kind": "direct", "received_at": time.time(),
+            "reachable": True, "has_password": bool(visibility) if visibility in (0, 1) else None,
             "tags": tags, "app_id": app_id, "game_port": game_port,
             "connect_address": _endpoint(host, game_port), "connect_port_source": port_source}
 
 
-def query_server(address: str, timeout: float = 2.0) -> dict:
-    """Read reported status from one selected query endpoint, never join it.
-
-    Performs one UDP request and, only on a valid challenge, one follow-up
-    on the same connected socket. Ping measures time to the first reply,
-    not two round trips on challenged servers. Raises ServerQueryError on failure.
-    """
-    host, port = _parts(address)
-    deadline = time.monotonic() + _seconds(timeout)
+def _measure_probe(host, port, deadline, cancel_event):
     try:
-        family, target = _resolve(host, port, deadline)
+        _check_cancel(cancel_event)
+        family, target = _resolve(host, port, deadline, cancel_event)
+        _check_cancel(cancel_event)
         with socket.socket(family, socket.SOCK_DGRAM, socket.IPPROTO_UDP) as sock:
             sock.settimeout(_remaining(deadline))
             sock.connect(target)
-            start = time.monotonic()
+            _check_cancel(cancel_event)
+            # Windows perf_counter is high-resolution; DNS and queue wait are not RTT.
+            start = time.perf_counter_ns()
             sock.send(_INFO)
-            message, received = _message(sock, deadline)
-            latency = max(0, round((received - start) * 1000))
+            message, first = _message(sock, deadline, cancel_event)
+            latency_us = max(0, (first - start + 500) // 1000)
             if message[:1] == b"A":
                 if len(message) != 5:
                     raise _invalid()
+                _check_cancel(cancel_event)
                 sock.settimeout(_remaining(deadline))
                 sock.send(_INFO + message[1:])
-                message, _ = _message(sock, deadline)
-            return _server_info(message, host, port, latency)
+                message, _ = _message(sock, deadline, cancel_event)
+            _check_cancel(cancel_event)
+            row = _server_info(message, host, port, latency_us)
+            _remaining(deadline)
+            return row
     except TimeoutError:
-        raise ServerQueryError("查询超时；请检查查询端口、网络或服务器状态。") from None
+        raise QueryTimeout("查询超时；请检查查询端口、网络或服务器状态。") from None
     except ServerQueryError:
         raise
     except (OSError, UnicodeError) as exc:
         raise ServerQueryError(f"无法查询服务器：{exc}") from exc
 
 
+class _Probe:
+    def __init__(self):
+        self.done = threading.Event()
+        self.stop = threading.Event()
+        self.waiters = 0
+        self.row = self.error = None
+
+
+def _run_probe(flight, key, host, port, deadline):
+    try:
+        flight.row = _measure_probe(host, port, deadline, flight.stop)
+    except Exception as exc:
+        error_type = type(exc) if isinstance(exc, ServerQueryError) else ServerQueryError
+        flight.error = (error_type, str(exc) or "查询失败。")
+    finally:
+        with _PROBE_LOCK:
+            _probe_active.pop(key, None)
+            if not flight.stop.is_set() and flight.waiters:
+                _probe_recent[key] = (time.monotonic(), flight.row, flight.error)
+                _probe_recent.move_to_end(key)
+                while len(_probe_recent) > 128:
+                    _probe_recent.popitem(last=False)
+            flight.done.set()
+
+
+def query_server(address: str, timeout: float = 2.0, *, cancel_event=None,
+                 reuse_for: float = 1.0) -> dict:
+    """On-demand direct status query; call from a UI worker, never the Tk thread.
+
+    One UDP request, plus at most one valid challenge follow-up. Concurrent calls
+    for one normalized endpoint share a probe; canceling one waiter does not
+    cancel another. The first caller's timeout bounds the shared wire operation.
+    For debounce, reuse successes and failures for up to reuse_for seconds (0–5).
+    A reused row retains its original wall-clock received_at, RTT and field values.
+    No background polling. Only a complete, valid L4D2 response produces a row.
+    """
+    _check_cancel(cancel_event)
+    host, port = _parts(address)
+    key = _endpoint(host, port)
+    start = time.monotonic()
+    deadline = start + _seconds(timeout)
+    if (type(reuse_for) not in (int, float) or not 0 <= reuse_for <= 5):
+        raise ValueError("复用时间须为 0 至 5 秒。")
+    while True:
+        with _PROBE_LOCK:
+            _check_cancel(cancel_event)
+            now = time.monotonic()
+            if now >= deadline:
+                raise QueryTimeout("等待同一地址的查询结束时超时。")
+            flight = _probe_active.get(key)
+            if flight is None or not flight.stop.is_set():
+                shared = flight is not None
+                if flight is None:
+                    hit = _probe_recent.get(key)
+                    if hit and 0 <= now - hit[0] < reuse_for:
+                        if hit[2]:
+                            cls, message = hit[2]
+                            raise cls(message)
+                        return {**hit[1], "sample_kind": "cached"}
+                    if len(_probe_active) >= 4:
+                        raise QueryBusy("正在查询的地址已达上限，请稍候。")
+                    _probe_active[key] = flight = _Probe()
+                flight.waiters += 1
+                if not shared:
+                    try:
+                        threading.Thread(target=_run_probe, args=(flight, key, host, port, deadline),
+                                         name="akuma-a2s", daemon=True).start()
+                    except RuntimeError:
+                        _probe_active.pop(key, None)
+                        raise ServerQueryError("无法启动查询。") from None
+                break
+            # Its last waiter already left. Do not join stale work or open a
+            # parallel socket. Wait outside the lock; other retries will then
+            # share the newly registered probe (or its newly received sample).
+            retiring = flight.done
+        try:
+            _wait(retiring, deadline, cancel_event)
+        except TimeoutError:
+            raise QueryTimeout("等待上一查询关闭时超时；未发出新的查询。") from None
+    try:
+        _wait(flight.done, deadline, cancel_event)
+        if flight.error:
+            cls, message = flight.error
+            raise cls(message)
+        return {**flight.row, "sample_kind": "shared" if shared else "direct"}
+    except TimeoutError:
+        raise QueryTimeout("查询超时；请检查查询端口、网络或服务器状态。") from None
+    finally:
+        with _PROBE_LOCK:
+            flight.waiters -= 1
+            if not flight.waiters and not flight.done.is_set():
+                # A forced refresh was abandoned; its immediate retry must not
+                # silently reuse an even older pre-cancellation measurement.
+                _probe_recent.pop(key, None)
+                flight.stop.set()
+
+
+_RPG_MARK = re.compile(r"(?<![a-z0-9])(?:rpg|arpg|mmorpg|role[ -]?playing[ -]+game)(?![a-z0-9])|角色扮演")
+_RPG_NEG_BEFORE = re.compile(r"(?:(?<![a-z0-9])(?:non|no|not|without|anti|disabled?)"
+                             r"(?:[\s_-]+(?:a|an))?|非|无|無|不含|不是|禁用|关闭|關閉)[\s_:=-]*$")
+_RPG_NEG_AFTER = re.compile(r"^[\s_:=-]*(?:off\b|false\b|disabled\b|free\b|0\b|关闭|關閉|禁用)")
+
+
+def rpg_evidence(row: Mapping) -> str | None:
+    """Return the source of an explicit positive marker, or None (not proof of vanilla).
+
+    Look only at name and tags, not map, prefix, capacity, region or themed words.
+    Conflicting or explicitly negative labels are conservatively unclassified.
+    """
+    evidence = None
+    for field, label in (("tags", "服务器标签"), ("name", "房间名")):
+        value = row.get(field)
+        if not isinstance(value, str):
+            continue
+        value = unicodedata.normalize("NFKC", value[:2048]).casefold()
+        for marker in _RPG_MARK.finditer(value):
+            before, after = value[max(0, marker.start() - 30):marker.start()], value[marker.end():]
+            if _RPG_NEG_BEFORE.search(before) or _RPG_NEG_AFTER.match(after):
+                return None
+            if evidence is None:
+                evidence = label + "明确标注 RPG／角色扮演"
+    return evidence
+
+
+def _available(row, now):
+    src = row.get("source")
+    if src not in ("a2s", "srcdslist") or row.get("query_state", "ready") != "ready":
+        return False
+    if row.get("reachable") is not True or row.get("has_password") is not False:
+        return False
+    received = row.get("received_at")
+    if type(received) not in (int, float) or not 0 <= now - received <= (120 if src == "a2s" else 360):
+        return False
+    players, capacity = row.get("players"), row.get("capacity")
+    return type(players) is int and type(capacity) is int and 0 <= players < capacity <= 255
+
+
 def filter_servers(rows: Iterable[Mapping], min_players: int = 0,
                    max_players: int | None = None, exclude_keywords: Iterable[str] = (),
-                   *, hide_full: bool = False) -> list[dict]:
+                   *, hide_full: bool = False, available_only: bool = False,
+                   rpg_mode: str = "any") -> list[dict]:
     """Filter copies in input order. Counts/tags are server reports, not proof of mods.
 
     Unknown counts stay visible unless a nontrivial count/fullness filter is active.
-    A single string is one keyword; an iterable can contain several.
+    A single string is one keyword; an iterable can contain several. Availability
+    is a recent, ready, reachable, non-passworded report with a free slot; it is
+    not a guarantee of admission. RPG filtering uses affirmative public labels.
     """
     if (type(min_players) is not int or min_players < 0 or
             (max_players is not None and
              (type(max_players) is not int or max_players < min_players))):
         raise ValueError("人数上限不能小于下限，人数须为非负整数。")
+    if rpg_mode not in ("any", "exclude", "only"):
+        raise ValueError("RPG 筛选须为 any、exclude 或 only。")
+    now = time.time() if available_only else 0
     words = [exclude_keywords] if isinstance(exclude_keywords, str) else list(exclude_keywords)
     if not all(isinstance(word, str) for word in words):
         raise ValueError("排除词须为文本。")
     needles = [word.strip().casefold() for word in words if word.strip()]
     result = []
     for row in rows:
+        if available_only and not _available(row, now):
+            continue
+        if rpg_mode != "any" and (rpg_evidence(row) is not None) != (rpg_mode == "only"):
+            continue
         players, capacity = row.get("players"), row.get("capacity")
         if min_players or max_players is not None or hide_full:
             if type(players) is not int or players < min_players:
@@ -382,9 +585,11 @@ def filter_servers(rows: Iterable[Mapping], min_players: int = 0,
                 continue
             if hide_full and (type(capacity) is not int or players >= capacity):
                 continue
-        fields = [str(row.get(key) or "").casefold() for key in ("name", "map", "tags")]
-        if not any(word in field for field in fields for word in needles):
-            result.append(dict(row))
+        if needles:
+            fields = (str(row.get(key) or "").casefold() for key in ("name", "map", "tags"))
+            if any(word in field for field in fields for word in needles):
+                continue
+        result.append(dict(row))
     return result
 
 
@@ -408,13 +613,17 @@ def _open_json(url, seconds, label):
         raise ServerQueryError(f"{label}返回 HTTP {code}；也可以手动添加地址。") from None
 
 
-def _directory_get(ip, seconds, *, details=False):
+def _directory_get(ip, seconds, *, details=False, cancel_event=None):
+    _check_cancel(cancel_event)
     query = urlencode({"addr": str(ip), "format": "json"})
     url = "https://api.steampowered.com/ISteamApps/GetServersAtAddress/v1/?" + query
     with _open_json(url, seconds, "Steam 目录") as response:
         if response.status != 200:
             raise ServerQueryError(f"Steam 目录返回 HTTP {response.status}。")
+        _check_cancel(cancel_event)
         raw = response.read(_MAX_BYTES + 1)
+        _check_cancel(cancel_event)
+    stamp = time.time()
     if len(raw) > _MAX_BYTES:
         raise ServerQueryError("Steam 目录响应过大。")
     try:
@@ -429,6 +638,7 @@ def _directory_get(ip, seconds, *, details=False):
         raise ServerQueryError("无法解析 Steam 目录响应；可直接添加服务器地址。") from None
     found = {}
     for row in records:
+        _check_cancel(cancel_event)
         if not isinstance(row, dict) or str(row.get("appid")) != str(_APP):
             continue
         addr = row.get("addr")
@@ -453,7 +663,9 @@ def _directory_get(ip, seconds, *, details=False):
                       "connect_port_source": "steam_directory" if known else "assumed_query_port",
                       "game_port": game_port, "app_id": _APP, "source": "steam_directory",
                       "name": "", "map": "", "tags": "", "players": None,
-                      "capacity": None, "bots": None, "ping_ms": None}
+                      "capacity": None, "bots": None, "ping_ms": None, "ping_us": None,
+                      "received_at": stamp, "sample_kind": "directory",
+                      "reachable": None, "has_password": None}
             if endpoint not in found or (known and
                                         found[endpoint]["connect_port_source"] == "assumed_query_port"):
                 found[endpoint] = detail
@@ -462,48 +674,55 @@ def _directory_get(ip, seconds, *, details=False):
     return list(found.values()) if details else list(found)
 
 
-def _steam_lookup(ip, timeout, *, details):
-    global _next_directory
-    seconds = _seconds(timeout)
+def normalize_public_ipv4(ip: str) -> str:
+    """Pure, exact validation for a user-specified keyless Steam directory lookup."""
     try:
         if not isinstance(ip, str):
             raise ValueError
         address = _public_ip(ip.strip())
         if address.version != 4 or ":" in ip:
             raise ValueError
+        return str(address)
     except ValueError:
         raise ValueError("目录只接受单个公网 IPv4（不含端口）；局域网地址请直接添加。") from None
+
+
+def _steam_lookup(ip, timeout, *, details, cancel_event=None):
+    global _next_directory
+    _check_cancel(cancel_event)
+    seconds = _seconds(timeout)
+    address = normalize_public_ipv4(ip)
     now = time.monotonic()
     with _DIRECTORY_LOCK:
         if now < _next_directory:
             raise ServerQueryError("目录请求过于频繁，请稍候 5 秒。")
         _next_directory = now + 5.0
     try:
-        return _bounded(lambda: _directory_get(address, seconds, details=details),
-                        now + seconds, _DIRECTORY_SLOT)
+        return _bounded(lambda: _directory_get(address, seconds, details=details, cancel_event=cancel_event),
+                        now + seconds, _DIRECTORY_SLOT, cancel_event)
     except TimeoutError:
-        raise ServerQueryError("Steam 目录查询超时；可直接添加服务器地址。") from None
+        raise QueryTimeout("Steam 目录查询超时；可直接添加服务器地址。") from None
     except ServerQueryError:
         raise
     except (OSError, http.client.HTTPException) as exc:
         raise ServerQueryError(f"无法联系 Steam 目录：{exc}") from exc
 
 
-def discover_servers(ip: str, timeout: float = 4.0) -> list[str]:
+def discover_servers(ip: str, timeout: float = 4.0, *, cancel_event=None) -> list[str]:
     """Explicit Steam lookup of at most 32 query addresses on one public IPv4.
 
     Sends the entered IP to Valve, not names or favorites. No game servers are
     contacted. The shared rate limit is one Steam directory lookup per 5 seconds.
     """
-    return _steam_lookup(ip, timeout, details=False)
+    return _steam_lookup(ip, timeout, details=False, cancel_event=cancel_event)
 
 
-def discover_server_rows(ip: str, timeout: float = 4.0) -> list[dict]:
+def discover_server_rows(ip: str, timeout: float = 4.0, *, cancel_event=None) -> list[dict]:
     """Same Steam directory lookup, retaining the advertised game port when available."""
-    return _steam_lookup(ip, timeout, details=True)
+    return _steam_lookup(ip, timeout, details=True, cancel_event=cancel_event)
 
 
-def _array_items(response):
+def _array_items(response, cancel_event=None):
     """Read complete items of a JSON array without loading a large global list."""
     decoder = json.JSONDecoder()
     utf8 = codecs.getincrementaldecoder("utf-8")()
@@ -513,7 +732,9 @@ def _array_items(response):
 
     def pull():
         nonlocal buf, total, eof
+        _check_cancel(cancel_event)
         block = response.read(16 * 1024)
+        _check_cancel(cancel_event)
         total += len(block)
         if total > 2 * 1024 * 1024:
             raise ValueError("directory size limit")
@@ -535,6 +756,7 @@ def _array_items(response):
     if buf.startswith("]"):
         return
     for _ in range(1024):
+        _check_cancel(cancel_event)
         while True:
             try:
                 row, end = decoder.raw_decode(buf)
@@ -601,22 +823,25 @@ def _community_row(record, mode):
     bots = record.get("bots")
     return {"address": addr, "connect_address": addr, "name": field("name", 256),
             "map": field("map_name", 256), "tags": field("gametype", 1024),
-            "players": players, "capacity": capacity, "ping_ms": None,
+            "players": players, "capacity": capacity, "ping_ms": None, "ping_us": None,
+            "reachable": True, "has_password": record["has_password"]
+            if type(record.get("has_password")) is bool else None,
             "bots": bots if type(bots) is int and 0 <= bots <= 255 else None,
             "source": "srcdslist", "mode": mode, "app_id": _APP, "game_port": int(port),
             "connect_port_source": "community_directory"}
 
 
-def _community_get(mode, seconds):
+def _community_get(mode, seconds, cancel_event=None):
     # mode is one of our fixed provider slugs. No favorite, name, login or arbitrary
     # address is submitted; the directory can see the normal requester's IP address.
+    _check_cancel(cancel_event)
     url = f"https://srcdslist.com/api/v1/quickplay/{mode}/servers?game=l4d2"
     found = {}
     with _open_json(url, seconds, "社区目录 srcdslist") as response:
         if response.status != 200:
             raise ServerQueryError(f"社区目录 srcdslist 返回 HTTP {response.status}。")
         try:
-            for item in _array_items(response):
+            for item in _array_items(response, cancel_event):
                 row = _community_row(item, mode)
                 if row is not None:
                     found.setdefault(row["address"], row)
@@ -624,10 +849,11 @@ def _community_get(mode, seconds):
                         break
         except (ValueError, UnicodeError, RecursionError):
             raise ServerQueryError("无法读取社区目录数据；可改用 Steam 目录或手动地址。") from None
-    return list(found.values())
+    stamp = time.time()
+    return [{**row, "received_at": stamp, "sample_kind": "directory"} for row in found.values()]
 
 
-def community_servers(mode: str = "coop", timeout: float = 6.0) -> list[dict]:
+def community_servers(mode: str = "coop", timeout: float = 6.0, *, cancel_event=None) -> list[dict]:
     """Fetch up to 128 entries of one L4D2 mode from the independent srcdslist catalog.
 
     Explicit UI action, not Valve matchmaking. Upstream is about five minutes old;
@@ -636,6 +862,7 @@ def community_servers(mode: str = "coop", timeout: float = 6.0) -> list[dict]:
     Reuse a mode for 60 seconds and make at most one HTTPS call per 5 seconds.
     """
     global _next_community
+    _check_cancel(cancel_event)
     if not isinstance(mode, str):
         raise ValueError("未知社区目录模式。")
     slug = mode.strip().lower()
@@ -648,18 +875,20 @@ def community_servers(mode: str = "coop", timeout: float = 6.0) -> list[dict]:
     with _COMMUNITY_LOCK:
         cached = _community_cache.get(slug)
         if cached is not None and now - cached[0] < 60:
-            return [dict(row) for row in cached[1]]
+            return [{**row, "sample_kind": "cached"} for row in cached[1]]
         if now < _next_community:
             raise ServerQueryError("社区目录请求过于频繁，请稍候 5 秒。")
         _next_community = now + 5.0
     try:
-        rows = _bounded(lambda: _community_get(slug, seconds), now + seconds, _COMMUNITY_SLOT)
+        rows = _bounded(lambda: _community_get(slug, seconds, cancel_event),
+                        now + seconds, _COMMUNITY_SLOT, cancel_event)
     except TimeoutError:
-        raise ServerQueryError("社区目录超时；可改用 Steam 目录或手动地址。") from None
+        raise QueryTimeout("社区目录超时；可改用 Steam 目录或手动地址。") from None
     except ServerQueryError:
         raise
     except (OSError, http.client.HTTPException) as exc:
         raise ServerQueryError(f"无法联系社区目录 srcdslist：{exc}") from exc
+    _check_cancel(cancel_event)
     with _COMMUNITY_LOCK:
         _community_cache[slug] = (time.monotonic(), rows)
     return [dict(row) for row in rows]

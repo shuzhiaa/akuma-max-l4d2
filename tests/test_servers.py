@@ -6,6 +6,9 @@ import json
 import socket
 import struct
 import threading
+import time
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 import unittest
 import zlib
 from unittest.mock import MagicMock, patch
@@ -18,11 +21,11 @@ QUERY = SIMPLE + b"\x54Source Engine Query\x00"
 ENDPOINT = "192.0.2.40:27019"
 
 
-def info(app_id=550, *, name="夜班测试房", level="fixture_roof", extra=b""):
+def info(app_id=550, *, name="夜班测试房", level="fixture_roof", extra=b"", visibility=0):
     strings = b"".join(field.encode("utf-8") + b"\x00" for field in
                        (name, level, "left4dead2", "Local fixture"))
     return (b"I\x11" + strings + struct.pack("<HBBB", app_id, 3, 8, 1)
-            + b"dl\x00\x01" + b"3.0-test\x00" + extra)
+            + b"dl" + bytes((visibility, 1)) + b"3.0-test\x00" + extra)
 
 
 def multi(payload, *, compressed=False, checksum=None, size=None, ident=907):
@@ -82,15 +85,26 @@ class InputTests(unittest.TestCase):
 
 class StatusTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.object(svc, "_probe_recent", OrderedDict()))
         self.udp = MagicMock()
         self.udp.__enter__.return_value = self.udp
         self.socket_factory = self.enterContext(patch.object(svc.socket, "socket", return_value=self.udp))
         self.dns = self.enterContext(patch.object(svc.socket, "getaddrinfo",
                                                   side_effect=AssertionError("unexpected DNS")))
 
-    def check(self, *packets, address=ENDPOINT):
+    def tearDown(self):
+        # A cancelled caller can leave before its UDP worker closes the socket.
+        # Keep this fixture's clocks/network mocks in place until its own workers
+        # finish; never patch another test's active-flight registry.
+        fixture_keys = {ENDPOINT, "[::1]:27017", "example.test:27015"}
+        with svc._PROBE_LOCK:
+            closing = [job.done for key, job in svc._probe_active.items() if key in fixture_keys]
+        for done in closing:
+            self.assertTrue(done.wait(1.5), "synthetic probe did not finish before fixture teardown")
+
+    def check(self, *packets, address=ENDPOINT, timeout=2.0):
         self.udp.recv.side_effect = packets
-        return svc.query_server(address)
+        return svc.query_server(address, timeout, reuse_for=0)
 
     def test_normal_reply_and_optional_fields(self):
         extra = (b"\xf1" + struct.pack("<HQH", 27002, 1, 27020) +
@@ -102,7 +116,10 @@ class StatusTests(unittest.TestCase):
         self.assertGreaterEqual(row["ping_ms"], 0)
         self.assertEqual((row["address"], row["connect_address"], row["game_port"], row["tags"]),
                          (ENDPOINT, "192.0.2.40:27002", 27002, "coop,fixture"))
-        self.assertEqual(row["app_id"], 550)
+        self.assertEqual((row["app_id"], row["source"], row["sample_kind"]), (550, "a2s", "direct"))
+        self.assertGreater(row["received_at"], 0)
+        self.assertIs(row["reachable"], True)
+        self.assertIs(row["has_password"], False)
         self.assertEqual(row["connect_port_source"], "advertised")
         self.udp.connect.assert_called_once_with(("192.0.2.40", 27019))
         self.udp.send.assert_called_once_with(QUERY)
@@ -126,9 +143,9 @@ class StatusTests(unittest.TestCase):
             return packet
 
         self.udp.recv.side_effect = receive
-        with patch.object(svc.time, "monotonic", side_effect=lambda: clock[0]):
+        with patch.object(svc.time, "perf_counter_ns", side_effect=lambda: round(clock[0] * 1_000_000_000)):
             row = svc.query_server(ENDPOINT)
-        self.assertEqual(row["ping_ms"], 14)
+        self.assertEqual((row["ping_us"], row["ping_ms"]), (14000, 14))
         self.assertEqual([c.args[0] for c in self.udp.send.call_args_list], [QUERY, QUERY + nonce])
         self.socket_factory.assert_called_once()
 
@@ -174,8 +191,8 @@ class StatusTests(unittest.TestCase):
     def test_absent_reply_and_missing_fragment_timeout_without_retry(self):
         for packets in [[socket.timeout()], [multi(info())[1], socket.timeout()]]:
             self.udp.send.reset_mock()
-            with self.assertRaisesRegex(svc.ServerQueryError, "超时"):
-                self.check(*packets)
+            with self.assertRaisesRegex(svc.QueryTimeout, "超时"):
+                self.check(*packets, timeout=0.04)
             self.udp.send.assert_called_once_with(QUERY)
 
     def test_explicit_ipv6_endpoint(self):
@@ -211,6 +228,166 @@ class StatusTests(unittest.TestCase):
         self.socket_factory.assert_not_called()
 
 
+    def test_precancel_does_not_query_or_charge_directory_cooldowns(self):
+        stop = threading.Event()
+        stop.set()
+        with patch.object(svc, "_open_json") as http:
+            for action in (lambda: svc.query_server(ENDPOINT, cancel_event=stop),
+                           lambda: svc.discover_server_rows("11.22.33.44", cancel_event=stop),
+                           lambda: svc.community_servers(cancel_event=stop)):
+                with self.assertRaises(svc.QueryCancelled) as caught:
+                    action()
+                self.assertEqual(caught.exception.code, "cancelled")
+            self.assertFalse(http.called or self.dns.called or self.socket_factory.called)
+
+    def test_private_or_unknown_password_report_is_not_public(self):
+        locked = self.check(SIMPLE + info(visibility=1))
+        unknown = self.check(SIMPLE + info(visibility=7))
+        self.assertIs(locked["has_password"], True)
+        self.assertIsNone(unknown["has_password"])
+        self.assertEqual(svc.filter_servers([locked, unknown], available_only=True), [])
+
+    def test_recent_measurement_reused_without_redating_or_inventing_ping(self):
+        self.udp.recv.side_effect = [SIMPLE + info()]
+        with patch.object(svc.time, "perf_counter_ns", side_effect=[40000000, 40230000]), \
+             patch.object(svc.time, "time", return_value=1234.5):
+            a = svc.query_server(ENDPOINT)
+        a["name"] = "changed externally"
+        b = svc.query_server(ENDPOINT)
+        self.assertEqual((a["sample_kind"], b["sample_kind"]), ("direct", "cached"))
+        self.assertEqual((b["received_at"], b["ping_us"], b["ping_ms"]), (1234.5, 230, 0))
+        self.assertEqual(b["name"], "夜班测试房")
+        self.udp.send.assert_called_once_with(QUERY)
+
+    def test_result_after_deadline_never_becomes_a_live_sample(self):
+        tick = [300.0]
+        def overdue(_):
+            tick[0] += 1.5
+            return SIMPLE + info()
+        self.udp.recv.side_effect = overdue
+        with patch.object(svc.time, "monotonic", side_effect=lambda: tick[0]):
+            with self.assertRaises(svc.QueryTimeout):
+                svc.query_server(ENDPOINT, timeout=1)
+        self.udp.send.assert_called_once_with(QUERY)
+
+    def test_endpoint_failure_reused_without_fabricated_row(self):
+        self.udp.recv.side_effect = ConnectionRefusedError("fixture unreachable")
+        for _ in range(2):
+            with self.assertRaises(svc.ServerQueryError):
+                svc.query_server(ENDPOINT)
+        self.udp.send.assert_called_once_with(QUERY)
+
+    def _wait_for_joiners(self, n):
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline:
+            with svc._PROBE_LOCK:
+                flight = svc._probe_active.get(ENDPOINT)
+                if (flight is None and n == 0) or (flight is not None and flight.waiters == n):
+                    return
+            time.sleep(0.003)
+        self.fail("fixture did not reach expected waiter count")
+
+    def test_concurrent_duplicate_waiters_share_one_request_and_can_cancel_independently(self):
+        entered, allow, stop_first = threading.Event(), threading.Event(), threading.Event()
+
+        def hold(_):
+            entered.set()
+            allow.wait(1.4)
+            return SIMPLE + info()
+
+        self.udp.recv.side_effect = hold
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(svc.query_server, ENDPOINT, cancel_event=stop_first)
+            self.assertTrue(entered.wait(1))
+            second = pool.submit(svc.query_server, ENDPOINT)
+            try:
+                self._wait_for_joiners(2)
+                stop_first.set()
+                with self.assertRaises(svc.QueryCancelled):
+                    first.result(timeout=0.8)
+            finally:
+                allow.set()
+            r = second.result(timeout=1)
+            self.assertEqual((r["name"], r["sample_kind"]), ("夜班测试房", "shared"))
+        self.udp.send.assert_called_once_with(QUERY)
+
+    def test_cancel_then_immediate_retry_waits_for_old_socket_before_one_fresh_probe(self):
+        first_read, release_old = threading.Event(), threading.Event()
+        old_closed, retry_parked = threading.Event(), threading.Event()
+        stop, retry_token = threading.Event(), threading.Event()
+        fresh = MagicMock()
+        fresh.__enter__.return_value = fresh
+        fresh.recv.return_value = SIMPLE + info(name="fresh after cancel")
+        old = self.udp
+        old.__exit__.side_effect = lambda *_: old_closed.set() or False
+
+        def delayed_old_read(_):
+            first_read.set()
+            release_old.wait(2)
+            # Late challenge must not lead to a follow-up or a visible old result.
+            return SIMPLE + b"A1234"
+
+        old.recv.side_effect = delayed_old_read
+        calls = []
+        def make_socket(*_):
+            calls.append(1)
+            if len(calls) == 1:
+                return old
+            if not old_closed.is_set() or len(calls) > 2:
+                raise AssertionError("overlapping or duplicate wire probe")
+            return fresh
+
+        self.socket_factory.side_effect = make_socket
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(svc.query_server, ENDPOINT, cancel_event=stop)
+            try:
+                self.assertTrue(first_read.wait(1))
+                stop.set()
+                with self.assertRaises(svc.QueryCancelled):
+                    first.result(timeout=0.8)
+                with svc._PROBE_LOCK:
+                    closing = svc._probe_active[ENDPOINT].done
+                original_wait = svc._wait
+                def watch(signal, deadline, token):
+                    if signal is closing and token is retry_token:
+                        retry_parked.set()
+                    return original_wait(signal, deadline, token)
+                with patch.object(svc, "_wait", side_effect=watch):
+                    second = pool.submit(svc.query_server, ENDPOINT, 2, cancel_event=retry_token)
+                    self.assertTrue(retry_parked.wait(0.8), "retry should wait for the closing socket")
+                    self.assertEqual(len(calls), 1)
+                    release_old.set()
+                    row = second.result(timeout=1)
+            finally:
+                release_old.set()
+        self.assertEqual((row["name"], row["sample_kind"]), ("fresh after cancel", "direct"))
+        old.send.assert_called_once_with(QUERY)
+        fresh.send.assert_called_once_with(QUERY)
+        self.assertEqual(len(calls), 2)
+
+    def test_last_cancelled_waiter_does_not_send_late_challenge_or_cache_a_result(self):
+        entered, allow, stop = threading.Event(), threading.Event(), threading.Event()
+
+        def late_challenge(_):
+            entered.set()
+            allow.wait(1.4)
+            return SIMPLE + b"A1234"
+
+        self.udp.recv.side_effect = late_challenge
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            caller = pool.submit(svc.query_server, ENDPOINT, cancel_event=stop)
+            self.assertTrue(entered.wait(1))
+            stop.set()
+            try:
+                with self.assertRaises(svc.QueryCancelled):
+                    caller.result(timeout=0.8)
+            finally:
+                allow.set()
+        self._wait_for_joiners(0)
+        self.udp.send.assert_called_once_with(QUERY)
+        self.assertNotIn(ENDPOINT, svc._probe_recent)
+
+
 class FilterTests(unittest.TestCase):
     def setUp(self):
         self.rows = [
@@ -235,6 +412,37 @@ class FilterTests(unittest.TestCase):
         rows[0]["players"] = 12
         self.assertEqual(self.rows[0]["players"], 0)
         self.assertEqual(len(svc.filter_servers(self.rows, exclude_keywords=".*")), 4)
+
+
+    def test_available_is_ready_recent_open_not_full_not_unknown_or_guaranteed(self):
+        now = 500.0
+        good = {"source": "a2s", "received_at": 490, "reachable": True,
+                "has_password": False, "players": 3, "capacity": 4, "name": "ok"}
+        catalog = {**good, "source": "srcdslist", "received_at": 180, "name": "catalog"}
+        bad = [{"query_state": x} for x in ("pending", "running", "failed", "cancelled")]
+        bad += [{"received_at": 379}, {"received_at": 501}, {"received_at": float("nan")},
+                {"source": "steam_directory"}, {"reachable": None}, {"has_password": True},
+                {"has_password": None}, {"players": 4}, {"players": None}, {"capacity": None}]
+        rows = [{**good, **bad_row} for bad_row in bad]
+        rows += [good, catalog, {**catalog, "received_at": 139}]
+        with patch.object(svc.time, "time", return_value=now):
+            self.assertEqual([r["name"] for r in svc.filter_servers(rows, available_only=True)],
+                             ["ok", "catalog"])
+
+    def test_only_explicit_positive_rpg_evidence_never_guess_from_slots_or_map(self):
+        positive = [{"name": "合家欢 ＲＰＧ服"}, {"name": "北区", "tags": "coOp,role-playing game"},
+                    {"tags": "trial;ARPG"}, {"name": "角色扮演 / 体验"}]
+        unclear = [{"name": "升级打怪", "map": "rpg_map", "capacity": 32}, {"tags": "warpgate"},
+                   {"name": "非RPG"}, {"name": "NO-RPG"}, {"tags": "rpg:off"},
+                   {"name": "不会说 RPG-free 就是 RPG"}, {"name": "不是 RPG", "tags": "rpg"}]
+        for r in positive:
+            self.assertIsInstance(svc.rpg_evidence(r), str)
+        for r in unclear:
+            self.assertIsNone(svc.rpg_evidence(r))
+        self.assertEqual(svc.filter_servers(positive + unclear, rpg_mode="only"), positive)
+        self.assertEqual(svc.filter_servers(positive + unclear, rpg_mode="exclude"), unclear)
+        with self.assertRaises(ValueError):
+            svc.filter_servers([], rpg_mode="guess")
 
 
 class DirectoryTests(unittest.TestCase):
@@ -279,6 +487,14 @@ class DirectoryTests(unittest.TestCase):
         self.assertEqual(reported["address"], self.ip + ":27018")
         self.assertIsNone(reported["players"])
         self.assertIsNone(reported["ping_ms"])
+        self.assertIsNone(reported["ping_us"])
+        self.assertEqual(reported["sample_kind"], "directory")
+        self.assertEqual(svc.filter_servers([reported], available_only=True), [])
+        self.udp.assert_not_called()
+
+    def test_public_ipv4_normalizer_is_pure(self):
+        self.assertEqual(svc.normalize_public_ipv4(" " + self.ip + " "), self.ip)
+        self.transport.assert_not_called()
         self.udp.assert_not_called()
 
     def test_private_or_non_numeric_address_never_disclosed(self):
@@ -333,6 +549,7 @@ class CommunityTests(unittest.TestCase):
     def setUp(self):
         self.transport = self.enterContext(patch.object(svc, "_open_json"))
         self.enterContext(patch.object(svc, "_community_cache", {}))
+        self.enterContext(patch.object(svc, "_COMMUNITY_SLOT", threading.BoundedSemaphore(1)))
         self.enterContext(patch.object(svc, "_next_community", float("-inf")))
         self.udp = self.enterContext(patch.object(svc.socket, "socket",
                                                   side_effect=AssertionError("no game server")))
@@ -399,6 +616,44 @@ class CommunityTests(unittest.TestCase):
         self.assertTrue(rows[-1]["address"].endswith(":27127"))
         self.assertLess(self.response.transferred, 128 * 1024)
         self.assertTrue(self.response.closed)
+
+    def test_cached_directory_uses_original_receipt_not_an_invented_live_measurement(self):
+        self.mock_data([community_fixture(has_password=False)])
+        with patch.object(svc.time, "time", return_value=200.0):
+            original = svc.community_servers("coop")
+        with patch.object(svc.time, "time", return_value=204.0):
+            cached = svc.community_servers("campaign")
+            self.assertEqual(svc.filter_servers(cached, available_only=True), cached)
+        self.assertEqual(original[0]["sample_kind"], "directory")
+        self.assertEqual((cached[0]["sample_kind"], cached[0]["received_at"]), ("cached", 200.0))
+        self.assertIsNone(cached[0]["ping_ms"])
+        self.assertIsNone(cached[0]["ping_us"])
+        self.transport.assert_called_once()
+
+    def test_cancelling_blocked_http_discards_late_directory_and_skips_cache(self):
+        entered, release, finished = (threading.Event() for _ in range(3))
+        stop = threading.Event()
+        def hold(_mode, _timeout, token):
+            entered.set()
+            try:
+                release.wait(1.5)
+                svc._check_cancel(token)
+                return [community_fixture()]
+            finally:
+                finished.set()
+        with patch.object(svc, "_community_get", side_effect=hold) as work, ThreadPoolExecutor(1) as pool:
+            caller = pool.submit(svc.community_servers, "campaign", 2, cancel_event=stop)
+            self.assertTrue(entered.wait(1))
+            stop.set()
+            try:
+                with self.assertRaises(svc.QueryCancelled):
+                    caller.result(timeout=0.8)
+            finally:
+                release.set()
+            self.assertTrue(finished.wait(1))
+            work.assert_called_once()
+        self.assertEqual(svc._community_cache, {})
+        self.udp.assert_not_called()
 
     def test_provider_error_is_not_empty_or_a_manual_query(self):
         for raw in (b'{"error":"RATE_LIMITED"}', b"[{", b'[{"name":"\xff"}]',

@@ -2,6 +2,10 @@
 from __future__ import annotations
 
 import re
+from functools import partial
+from math import isfinite
+from threading import Event
+from time import localtime, monotonic
 import tkinter as tk
 from time import strftime
 from tkinter import messagebox, ttk
@@ -12,124 +16,354 @@ from .widgets import ACCENT, DIM, FIELD, FONT, MUTED, PANEL, TEXT, ReadPanel, Ta
 
 
 class ServersPage(Page):
+    """The foreground server request is explicit, replaceable and locally observable."""
+
+    RPG_MODES = {"不限": "any", "隐藏有线索": "exclude", "仅有线索": "only"}
+
     def __init__(self, app):
         super().__init__(app)
-        self.rows = {}
-        self.directory_rows = {}
+        self.rows, self.directory_rows, self.pending = {}, {}, {}
         self.directory_label = ""
-        self.pending = {}
+        self._probe_state = {}
+        self._active = None
+        self._generation = 0
+        self._timer = None
         self.address = tk.StringVar(app.root)
         self.minp = tk.StringVar(app.root, value=app.prefs.min_players)
         self.maxp = tk.StringVar(app.root, value=app.prefs.max_players)
         self.words = tk.StringVar(app.root, value=app.prefs.keywords)
+        self.available_only = tk.BooleanVar(app.root, value=False)
+        self.rpg_mode = tk.StringVar(app.root, value="不限")
         self.count = tk.StringVar(app.root)
-        self.modes = {"合作战役":"campaign", "写实":"realism", "对抗":"versus", "生还":"survival", "清道夫":"scavenge", "自定义战役":"custom-campaign"}
+        self.feedback = tk.StringVar(app.root, value="尚未发起查询。目录只列快照；要测延迟，请查询单个房间。")
+        try:
+            self._filters = self._read_filters()
+        except ValueError:
+            self._filters = (0, None, [])
+            self.feedback.set("保存的人数范围无效，暂不按人数筛选；请更正后应用。")
+        self.modes = {"合作战役": "campaign", "写实": "realism", "对抗": "versus", "生还": "survival",
+                      "清道夫": "scavenge", "自定义战役": "custom-campaign"}
         self.mode = tk.StringVar(app.root, value="合作战役")
-        directory = row(self.frame, pady=(0,5))
-        label(directory, "社区目录").pack(side="left", padx=(0,8))
-        ttk.Combobox(directory, textvariable=self.mode, state="readonly", width=10,
-                     values=list(self.modes)).pack(side="left", padx=(0,7))
-        button(directory, "载入房间", self.community, primary=True)
-        label(directory, "srcdslist  ·  非 Valve 官方，约 5 分钟更新", color=DIM, size=9).pack(side="left", padx=4)
+        directory = row(self.frame, pady=(0, 2))
+        label(directory, "社区目录").pack(side="left", padx=(0, 8))
+        self.mode_box = ttk.Combobox(directory, textvariable=self.mode, state="readonly", width=10,
+                                     values=list(self.modes))
+        self.mode_box.pack(side="left", padx=(0, 7))
+        self.mode_box.bind("<<ComboboxSelected>>", self._mode_changed)
+        self.load_button = button(directory, "载入房间", self.community, primary=True)
+        self.cancel_button = button(directory, "取消查询", self.cancel_read)
+        self.cancel_button.state(["disabled"])
+        label(directory, "srcdslist 第三方快照 · 非实时", color=DIM, size=9).pack(side="left", padx=2)
+
         bar = row(self.frame)
-        label(bar, "地址").pack(side="left", padx=(0,8))
+        label(bar, "地址").pack(side="left", padx=(0, 8))
         self.address_field = field(bar, self.address, expand=True)
         self.address_field.bind("<Return>", lambda _: self.query(self.address.get()))
-        button(bar, "查询地址", lambda: self.query(self.address.get()))
-        button(bar, "发现同 IP 端口", self.discover)
-        second = row(self.frame, pady=(0,3))
-        button(second, "Steam 服务器浏览器 ↗", lambda: self.app.open_link("steam://open/servers"))
-        button(second, "导入地址", self.paste)
-        button(second, "收藏地址", self.favorite)
-        button(second, "显示收藏", self.favorites)
-        hint(self.frame, "社区目录不测速。输入地址或选择房间可向单台服务器实测；「同 IP」向 Steam 查询该公网 IPv4。", pady=(2,6))
+        self.query_button = button(bar, "查询地址", lambda: self.query(self.address.get()))
+        self.discover_button = button(bar, "查询同 IP 目录", self.discover)
+        bar = row(self.frame, pady=(0, 2))
+        button(bar, "Steam 服务器 ↗", lambda: self.app.open_link("steam://open/servers"))
+        self.friends_button = button(bar, "查看 Steam 好友动态", self.friends)
+        button(bar, "导入地址", self.paste)
+        button(bar, "收藏地址", self.favorite)
+        button(bar, "显示收藏", self.favorites)
+
         bar = row(self.frame)
-        label(bar, "人数").pack(side="left", padx=(0,5))
+        label(bar, "人数").pack(side="left", padx=(0, 4))
         field(bar, self.minp, 4)
-        label(bar, "至").pack(side="left", padx=(0,6))
+        label(bar, "至").pack(side="left", padx=(0, 4))
         field(bar, self.maxp, 4)
-        label(bar, "屏蔽词").pack(side="left", padx=(0,6))
-        field(bar, self.words, 18, expand=True)
+        label(bar, "屏蔽词").pack(side="left", padx=(0, 5))
+        field(bar, self.words, 16, expand=True).bind("<Return>", lambda _: self.apply_filter())
         button(bar, "应用筛选", self.apply_filter)
-        label(self.frame, textvariable=self.count, color=DIM, size=9).pack(anchor="w", pady=(6,0))
-        self.table = Table(self.frame, [("name","房间名称",165),("map","地图",90),("people","人数 / 容量",78),
-                         ("ping","延迟",62),("origin","来源",70),("address","地址",134),("time","接收时间",75)],
-                         "尚未载入房间\n选择上方的「载入房间」查看社区快照，或输入已知地址实测。")
-        r = row(self.frame)
-        button(r, "查询所选", self.refresh_selected)
-        button(r, "复制查询地址", self.copy)
-        button(r, "用 Steam 连接 ↗", self.connect)
+        options = row(self.frame)
+        self.seats_button = ttk.Checkbutton(options, text="仅看近期报有空位", variable=self.available_only,
+                                            command=self._quick_filter)
+        self.seats_button.pack(side="left", padx=(0, 12))
+        label(options, "RPG 线索").pack(side="left", padx=(0, 4))
+        self.rpg_box = ttk.Combobox(options, textvariable=self.rpg_mode, state="readonly",
+                                    values=list(self.RPG_MODES), width=10)
+        self.rpg_box.pack(side="left", padx=(0, 8))
+        self.rpg_box.bind("<<ComboboxSelected>>", lambda _: self._quick_filter())
+        button(options, "筛选说明", self.filter_help)
+        label(self.frame, textvariable=self.feedback, color=ACCENT, size=9, width=1).pack(fill="x", pady=(3, 0))
+        label(self.frame, textvariable=self.count, color=DIM, size=9, width=1).pack(fill="x")
+        self.table = Table(self.frame, [("display_name", "房间 / 查询状态", 145), ("people", "人数 / 容量", 78),
+                           ("ping", "实测延迟", 78), ("origin", "来源", 72), ("evidence", "RPG 线索", 86),
+                           ("map", "地图", 82), ("address", "查询地址", 126), ("time", "样本时间", 77)],
+                           "尚未载入房间\n点击「载入房间」查看第三方目录，或输入已知地址查询单服。")
+        bar = row(self.frame)
+        button(bar, "查询所选", self.refresh_selected)
+        button(bar, "复制查询地址", self.copy)
+        button(bar, "用 Steam 连接 ↗", self.connect)
+        self.frame.bind("<Destroy>", self._destroyed, add="+")
         self.refresh()
 
+    def _read_filters(self):
+        lo = int(self.minp.get().strip() or "0")
+        raw_hi = self.maxp.get().strip()
+        hi = int(raw_hi) if raw_hi else None
+        if lo < 0 or (hi is not None and hi < lo):
+            raise ValueError
+        words = [v.strip() for v in re.split(r"[,，;；、\n]", self.words.get()) if v.strip()]
+        return lo, hi, words
+
+    def _say(self, message):
+        self.feedback.set(str(message))
+        self.app.set_status(message)
+
+    @staticmethod
+    def _rtt(rec, measured):
+        if measured:
+            for key, scale in (("ping_us", 1000), ("ping_ms", 1)):
+                n = rec.get(key)
+                if type(n) in (float, int) and isfinite(n) and n >= 0:
+                    ms = n / scale
+                    return ("<1 ms" if ms < 1 else f"{ms:.0f} ms"), ms
+        return "未测", None
+
+    @staticmethod
+    def _sample_clock(rec):
+        stamp = rec.get("received_at")
+        if type(stamp) in (int, float) and isfinite(stamp) and stamp > 0:
+            try:
+                return strftime("%H:%M:%S", localtime(stamp))
+            except (OSError, OverflowError, ValueError):
+                pass
+        return "未知"
+
     def refresh(self):
-        try:
-            lo, hi = int(self.minp.get().strip() or "0"), int(self.maxp.get().strip()) if self.maxp.get().strip() else None
-            if lo < 0 or (hi is not None and hi < lo):
-                raise ValueError
-            words = [x.strip() for x in re.split(r"[,，;；、\n]", self.words.get()) if x.strip()]
-            combined = {**self.directory_rows, **self.rows}
-            filtered = servers.filter_servers(list(combined.values()), lo, hi, words)
-        except (ValueError, TypeError):
-            self.app.set_status("人数范围无效：请输入非负整数，上限不得小于下限。")
-            return False
-        ready = []
+        lo, hi, words = self._filters
+        combined = {a: {"address": a, **(r or {})} for a, r in self.pending.items()}
+        combined.update(self.directory_rows)
+        combined.update(self.rows)
+        samples = [{**r, "query_state": self._probe_state.get(a, r.get("query_state", "ready"))}
+                   for a, r in combined.items()]
+        mode = self.RPG_MODES[self.rpg_mode.get()]
+        filtered = servers.filter_servers(samples, lo, hi, words, available_only=self.available_only.get(),
+                                          rpg_mode=mode)
+        selected = self.table.selected() or {}
+        data = []
         for rec in filtered:
-            ping = rec.get("ping_ms")
-            ready.append({**rec, "people":f'{rec["players"]} / {rec["capacity"]}',
-                          "ping":f"{ping:.0f} ms" if isinstance(ping, (int, float)) else "未测",
-                          "origin":"社区快照" if rec.get("source") == "srcdslist" else "单服实测"})
-        ready.sort(key=lambda r: (r.get("ping_ms") is None, r["ping_ms"] if r.get("ping_ms") is not None else -r["players"]))
-        unknown = [{**(self.pending[a] or {}), "address":a,"name":"待查询（未筛选）","map":"·","people":"·","ping":"·","origin":"地址","time":"·"} for a in self.pending if a not in combined]
-        self.table.fill(ready+unknown, "没有符合条件的房间。可调整人数、屏蔽词后再次筛选。" if combined else None)
-        self.count.set(f"目录{self.directory_label} {len(self.directory_rows)}  ·  实测 {len(self.rows)}  ·  匹配 {len(ready)}  ·  待查询 {len(unknown)}     人数口径因来源而异；屏蔽词以逗号分隔。")
+            a = rec["address"]
+            measured = a in self.rows
+            catalog = a in self.directory_rows
+            source = rec.get("source")
+            kind = rec.get("sample_kind")
+            state = rec["query_state"]
+            ping, milliseconds = self._rtt(rec, measured)
+            origin = ("实测缓存" if kind == "cached" else "共享实测" if kind == "shared" else "单服实测") if measured else (
+                ("目录缓存" if kind == "cached" else "社区快照") if catalog else
+                "Steam 目录" if source == "steam_directory" else "候选地址")
+            prefix = {"pending": "等待查询", "failed": "查询失败", "cancelled": "已取消"}.get(state)
+            name = rec.get("name") or ("未返回名称" if measured or catalog else "待核实地址")
+            players, capacity = rec.get("players"), rec.get("capacity")
+            display_count = lambda n: str(n) if type(n) is int and n >= 0 else "?"
+            people = f"{display_count(players)} / {display_count(capacity)}" if measured or catalog else "未知"
+            evidence = servers.rpg_evidence(rec) or ("未见线索" if measured or catalog else "未知")
+            data.append({**rec, "display_name": f"{prefix} · {name}" if prefix else name,
+                         "people": people, "ping": ("上次 " if measured and prefix and milliseconds is not None else "") + ping,
+                         "origin": origin, "evidence": evidence, "time": self._sample_clock(rec),
+                         "_order": (milliseconds is None, milliseconds if milliseconds is not None else 0,
+                                    -(players if type(players) is int else -1), a)})
+        data.sort(key=lambda r: r["_order"])
+        empty = "没有符合筛选的房间。可取消空位 / RPG 条件，或调整人数和屏蔽词。" if combined else (
+            "该模式的目录没有返回房间。可更换模式或输入已知地址。" if self.directory_label else None)
+        self.table.fill(data, empty)
+        # Rows change when a query finishes; preserve a deliberate selection by address, not row index.
+        for iid, rec in self.table.lookup.items():
+            if rec["address"] == selected.get("address"):
+                self.table.tree.selection_set(iid)
+                break
+        self.count.set(f"目录{(' · ' + self.directory_label) if self.directory_label else ''} {len(self.directory_rows)}"
+                       f"   /   已实测 {len(self.rows)}   /   总地址 {len(combined)}   /   当前显示 {len(data)}")
         return True
 
+    def _filter_note(self):
+        if self.rpg_mode.get() == "仅有线索" and any(w.casefold() == "rpg" for w in self._filters[2]):
+            return "名称含 RPG 的房间仍会被屏蔽词 RPG 排除；删去该词并应用即可查看。"
+        if self.available_only.get():
+            return "仅保留近期报告有空位、可达且未设密码的样本；不保证现在能加入。"
+        return "仅筛选已有样本，未发起网络请求。"
+
+    def _quick_filter(self):
+        self.refresh()
+        self._say(self._filter_note())
+
     def apply_filter(self):
-        if self.refresh() and self.app.remember(min_players=self.minp.get(), max_players=self.maxp.get(), keywords=self.words.get()):
-            self.app.set_status("已应用并保存筛选条件。")
+        try:
+            self._filters = self._read_filters()
+        except ValueError:
+            self._say("人数范围无效：请输入非负整数，上限不得小于下限。原筛选未改动。")
+            return
+        self.refresh()
+        if self.app.remember(min_players=self.minp.get(), max_players=self.maxp.get(), keywords=self.words.get()):
+            self._say("人数和屏蔽词已保存。" + self._filter_note())
+        else:
+            self.feedback.set(self.app.status.get())
+
+    def filter_help(self):
+        messagebox.showinfo("如何理解房间筛选",
+            "空位：只显示近期报告可达、未设密码且人数低于容量的样本。未知、过期或最近查询失败的地址不算可用。"
+            "人数因来源而异，显示空位不保证能加入。\n\n"
+            "RPG：只看名称或标签的明确线索，不检查插件。未见线索不等于没有 RPG；屏蔽词仍同时生效。"
+            "可用中英文逗号分隔屏蔽词。\n\n"
+            "延迟：仅显示单服 A2S 请求到首个回包的耗时，不是目录加载时间。缓存复用原测量和时间。",
+            parent=self.app.root)
+
+    def _mode_changed(self, _=None):
+        if self._active and self._active["kind"] == "directory" and self._active["key"] != self.mode.get():
+            self.cancel_read(announce=False)
+        self._say(f"已选择{self.mode.get()}；点击「载入房间」才会查询，已有列表保留。")
+
+    def _stop_timer(self):
+        if self._timer is not None:
+            self.frame.after_cancel(self._timer)
+            self._timer = None
+
+    def _tick(self):
+        self._timer = None
+        req = self._active
+        if req is None:
+            return
+        item = next((r for r in self.app.work.records() if r.number == req["number"]), None)
+        note = {"等候中": "等候队列", "处理中": "等待结果", "已完成": "结果待显示",
+                "失败": "请求已结束", "已取消": "请求已结束"}.get(getattr(item, "state", ""), "已提交")
+        self.feedback.set(f"{note}：{req['label']} · 已过 {monotonic() - req['start']:.1f} 秒")
+        self._timer = self.frame.after(300, self._tick)
+
+    def _destroyed(self, event):
+        if event.widget != self.frame:
+            return
+        self._stop_timer()
+        if self._active is not None:
+            self._active["event"].set()
+            self._active = None
+        self._generation += 1
+
+    def cancel_read(self, announce=True):
+        req = self._active
+        if req is None:
+            return
+        self._active = None
+        self._generation += 1
+        req["event"].set()  # an active socket/HTTP call may still be winding down
+        self.app.work.cancel(req["number"])  # drop it outright when still queued
+        self._stop_timer()
+        self.cancel_button.state(["disabled"])
+        if req["kind"] == "probe":
+            self._probe_state[req["key"]] = "cancelled"
+            self.refresh()
+        if announce:
+            self._say("已取消等待，不会采纳这次结果。已发出的请求可能仍在结束。")
+
+    def _submit(self, kind, key, name, fetch, apply):
+        if self._active and (self._active["kind"], self._active["key"]) == (kind, key):
+            self._say(f"已提交同一请求：{name}。未重复加入队列。")
+            return
+        self.cancel_read(announce=False)
+        self._generation += 1
+        generation = self._generation
+        event = Event()
+        current = lambda: self._generation == generation
+
+        def done(value):
+            if current():
+                try:
+                    message = apply(value)
+                except Exception as exc:
+                    self._say(f"无法显示{name}的结果：{exc}")
+                    raise
+                self._say(message)
+
+        def ended(state, error):
+            if not current():
+                return
+            self._active = None
+            self._stop_timer()
+            self.cancel_button.state(["disabled"])
+            if state != "已完成":
+                if kind == "probe":
+                    self._probe_state[key] = "cancelled" if state == "已取消" else "failed"
+                    self.refresh()
+                self._say(f"{name}：已取消，未采用新结果。" if state == "已取消" else f"{name}失败：{error}。未更新样本。")
+
+        # The worker captures only the backend callable, plain arguments and Event; no Tk object.
+        idx = self.app.submit(name, f"lobby:{generation}:{kind}:{key}", partial(fetch, cancel_event=event),
+                              done, on_end=ended, is_current=current)
+        if idx is None:
+            self.feedback.set(self.app.status.get())
+            return
+        self._active = {"kind": kind, "key": key, "label": name, "number": idx, "event": event, "start": monotonic()}
+        self.cancel_button.state(["!disabled"])
+        self._say(f"已提交：{name}。可取消等待；新查询会替代本次。")
+        self._timer = self.frame.after(300, self._tick)
+        if kind == "probe":
+            self._probe_state[key] = "pending"
+            self.pending.setdefault(key, None)
+            self.refresh()
 
     def query(self, raw):
         try:
             addr = servers.normalize_address(raw)
         except (TypeError, ValueError) as exc:
-            self.app.set_status(exc)
+            self._say(exc)
             return
-        def done(result):
-            key = result["address"]
-            hint_row = self.directory_rows.get(key) or self.directory_rows.get(addr) or self.pending.get(addr) or {}
-            if (result.get("connect_port_source") == "assumed_query_port" and hint_row.get("connect_address")
-                and hint_row.get("connect_port_source") not in {"assumed_query_port", None}):
-                result = {**result, "connect_address":hint_row["connect_address"],
-                          "connect_port_source":hint_row["connect_port_source"]}
+
+        def loaded(rec):
+            key = rec["address"]
+            port_rows = (self.directory_rows.get(key), self.directory_rows.get(addr), self.pending.get(addr))
+            hint_row = next((r for r in port_rows if r and r.get("connect_address") and
+                             r.get("connect_port_source") in {"steam_directory", "community_directory", "advertised"}), None)
+            if rec.get("connect_port_source") == "assumed_query_port" and hint_row:
+                rec = {**rec, "connect_address": hint_row["connect_address"],
+                       "connect_port_source": hint_row["connect_port_source"]}
             self.pending.pop(addr, None)
             self.rows.pop(addr, None)
-            self.rows[key] = {**result, "time":strftime("%H:%M:%S")}
+            self._probe_state.pop(addr, None)
+            self._probe_state[key] = "ready"
+            self.rows[key] = dict(rec)
             self.refresh()
-            self.app.set_status(f'已测：{result["name"]}  ·  {result["ping_ms"]:.0f} ms')
-        self.app.submit("查询服务器 " + addr, "server:"+addr, lambda: servers.query_server(addr), done)
+            description = {"cached": "复用此前实测", "shared": "复用同次实测"}.get(rec.get("sample_kind"), "单服实测完成")
+            return f"{description}：{rec.get('name') or key}，首包延迟 {self._rtt(rec, True)[0]}。"
+
+        self._submit("probe", addr, "单服查询 " + addr, partial(servers.query_server, addr), loaded)
 
     def community(self):
-        mode = self.modes[self.mode.get()]
         name = self.mode.get()
+        mode = self.modes.get(name)
+        if not mode:
+            self._say("请选择列表中的社区模式。")
+            return
+
         def loaded(rows):
-            mark = strftime("%H:%M:%S")
-            self.directory_rows = {r["address"]:{**r, "time":mark} for r in rows}
+            self.directory_rows = {r["address"]: dict(r) for r in rows}
             self.directory_label = name
             self.refresh()
-            self.app.set_status(f"srcdslist · {name}：{len(rows)} 个目录条目。延迟未测；此列表不是全部房间。")
-        self.app.submit("载入社区房间：" + name, "community-directory", lambda: servers.community_servers(mode), loaded)
+            cached = bool(rows) and all(r.get("sample_kind") == "cached" for r in rows)
+            src = "复用目录缓存" if cached else "目录返回"
+            return f"{name}：{src} {len(self.directory_rows)} 个条目。没有测速，也不是全部在线房间。"
+
+        self._submit("directory", name, "社区目录 · " + name, partial(servers.community_servers, mode), loaded)
 
     def discover(self):
-        host = self.address.get().strip()
-        if not host:
-            self.app.set_status("先在地址栏输入一个公网 IPv4，不带端口。")
+        try:
+            host = servers.normalize_public_ipv4(self.address.get())
+        except (TypeError, ValueError) as exc:
+            self._say(exc)
             return
-        def done(rows):
+
+        def loaded(rows):
             for item in rows:
                 self.pending[item["address"]] = item
             self.refresh()
-            self.app.set_status(f"Steam 返回该 IP 的 {len(rows)} 个 L4D2 查询地址；选中后点击「查询所选」。")
-        self.app.submit("Steam 同 IP 发现", "discovery:"+host, lambda: servers.discover_server_rows(host), done)
+            return f"Steam 目录返回 {len(rows)} 个该 IP 的 L4D2 查询地址。未扫描端口、未测延迟。"
+
+        self._submit("steam", host, "Steam 单 IP 目录 " + host, partial(servers.discover_server_rows, host), loaded)
+
+    def friends(self):
+        self.feedback.set("好友及在玩状态由 Steam 官方聊天显示；本工具不读取好友名单或账号数据。")
+        self.app.open_link("https://steamcommunity.com/chat/")
 
     def paste(self):
         top = tk.Toplevel(self.app.root)
@@ -148,7 +382,8 @@ class ServersPage(Page):
                 values = servers.parse_addresses(editor.get("1.0","end-1c"))
                 if not values:
                     raise ValueError("尚未输入地址。")
-                self.pending.update(dict.fromkeys(values))
+                for addr in values:
+                    self.pending.setdefault(addr, None)
                 self.refresh()
                 self.app.set_status(f"已导入 {len(values)} 个候选地址，未发起网络请求。")
                 top.destroy()
@@ -191,7 +426,8 @@ class ServersPage(Page):
             self.app.set_status("已更新本机收藏。")
 
     def favorites(self):
-        self.pending.update(dict.fromkeys(self.app.prefs.favorites))
+        for addr in self.app.prefs.favorites:
+            self.pending.setdefault(addr, None)
         self.refresh()
         self.app.set_status(f"收藏中的 {len(self.app.prefs.favorites)} 个地址已加入候选列表，不会自动查询。")
 
@@ -224,10 +460,6 @@ class WorkshopPage(Page):
         self.query = tk.StringVar(app.root)
         self.id = tk.StringVar(app.root)
         self.collections = tk.BooleanVar(app.root,value=False)
-        self.tag=tk.StringVar(app.root,value="全部")
-        self.tags={**{"全部":""},**{f"{label} · {key}":key for key,label in workshop.STEAM_TAGS.items()}}
-        self.sorts={label:k for k,label in workshop.SORTS.items()}
-        self.sort=tk.StringVar(app.root,value=workshop.SORTS["default"])
         self.count = tk.StringVar(app.root, value="数据来源：Steam 创意工坊  ·  App 550")
         self.revision = 0
         r = row(self.frame)
@@ -236,13 +468,9 @@ class WorkshopPage(Page):
         ttk.Checkbutton(r,text="合集",variable=self.collections,command=self.sync_collection).pack(side="left",padx=5)
         button(r,"官方网页搜索 ↗",self.browse,primary=True)
         button(r,"应用内搜索",self.search)
-        r=row(self.frame,pady=(3,2))
-        label(r,"Steam 标签").pack(side="left",padx=(0,6))
-        self.tag_box=ttk.Combobox(r,values=list(self.tags),state="readonly",textvariable=self.tag,width=18)
-        self.tag_box.pack(side="left",padx=(0,9))
-        label(r,"排序").pack(side="left",padx=(0,5))
-        ttk.Combobox(r,values=list(self.sorts),state="readonly",textvariable=self.sort,width=32).pack(side="left")
-        hint(self.frame,"筛选项只用 Steam 上真实存在的标签。合集不按成员标签推断分类；无 Web API 用户密钥可用官方网页。",pady=(3,5))
+        from .workshop_filters import WorkshopFilters
+        self.facets=WorkshopFilters(self.frame)
+        label(self.frame,textvariable=self.facets.help,color=DIM,size=9,wraplength=665).pack(anchor="w",pady=(1,3))
         r=row(self.frame)
         label(r,"工坊 ID").pack(side="left",padx=(0,7))
         field(r,self.id,expand=True).bind("<Return>",lambda _:self.lookup(False))
@@ -258,13 +486,10 @@ class WorkshopPage(Page):
         button(r,"Steam 中文页 ↗",self.website_zh)
 
     def sync_collection(self):
-        self.tag_box.configure(state="disabled" if self.collections.get() else "readonly")
-        if self.collections.get():
-            self.tag.set("全部")
+        self.facets.set_collection(self.collections.get())
 
     def filters(self):
-        return {"tag":"" if self.collections.get() else self.tags.get(self.tag.get(),""),
-                "sort":self.sorts.get(self.sort.get(),"default")}
+        return self.facets.request_options()
 
     def browse(self):
         try:
@@ -286,7 +511,7 @@ class WorkshopPage(Page):
                 tags=self._known_tags(r)
                 display="、".join(workshop.STEAM_TAGS.get(t,t) for t in tags)
                 entries.append({**r,"tag_display":display or "未返回"})
-            self.table.fill(entries,"没有可显示的项目。可能没有匹配结果，或条目已隐藏/不适用于本游戏。")
+            self.table.fill(entries,"Steam 此次没有返回符合条件的作品；可清空已选标签或更换关键词。隐藏／其他游戏的作品不会显示。")
             self.count.set(f"数据来源：Steam 创意工坊  ·  本次显示 {len(entries)} 项")
         if self.app.submit(name,key,task,done) is not None:self.revision=revision
 
@@ -302,7 +527,7 @@ class WorkshopPage(Page):
     def search(self):
         text,groups=self.query.get().strip(),self.collections.get()
         options=self.filters()
-        self.run("Steam 应用内搜索",f"search:{groups}:{options['tag']}:{options['sort']}:{text}",
+        self.run("Steam 应用内搜索",f"search:{groups}:{options['tags']}:{options['sort']}:{text}",
                  lambda:workshop.search_items(text,groups,**options))
 
     def selected(self):

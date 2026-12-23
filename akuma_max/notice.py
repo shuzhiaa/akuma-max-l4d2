@@ -5,7 +5,7 @@ import tkinter as tk
 from tkinter import ttk
 from typing import Callable
 
-from . import __author__, __version__
+from . import PUBLIC_VERSION, __author__, __version__
 from .widgets import ACCENT, BG, DIM, FIELD, FONT, LINE, MUTED, PANEL, TEXT, label
 
 # Update only if the message itself changes meaningfully, not for every build.
@@ -37,7 +37,7 @@ class Notice:
         self.title.pack(anchor="w", pady=(3,2))
         self.signature = label(head, f"作者：{__author__}     ·     Akuma Max {__version__}", bg=BG, color=ACCENT, size=11, bold=True)
         self.signature.pack(anchor="w")
-        label(head, "适用于《求生之路 2》的独立开发预览版，非 Valve 官方工具。", bg=BG, color=MUTED, size=10, wraplength=530).pack(anchor="w", pady=(5,0))
+        label(head, "适用于《求生之路 2》的独立开源工具，非 Valve 官方出品。", bg=BG, color=MUTED, size=10, wraplength=530).pack(anchor="w", pady=(5,0))
 
         body = tk.Frame(win, bg=FIELD, highlightthickness=1, highlightbackground=LINE)
         body.pack(fill="both", expand=True, padx=22, pady=(0,8))
@@ -72,7 +72,7 @@ class Notice:
         self.download_link = tk.Label(linkbar,text="一键下载 Windows 版（解压即用）",bg=BG,fg="#95c9ff",cursor="hand2",
                               font=(FONT,10,"underline"),takefocus=True,highlightthickness=1,highlightbackground=BG,highlightcolor=ACCENT)
         self.download_link.pack(anchor="w")
-        label(linkbar,"直达本版 GitHub ZIP；完整解压并保留 _internal。应用内校验请用「更新与连接」。",bg=BG,color=DIM,size=9,wraplength=520).pack(anchor="w")
+        label(linkbar,f"本版便携包：GitHub v{PUBLIC_VERSION}。请完整解压 ZIP 并保留 _internal。",bg=BG,color=DIM,size=9,wraplength=520).pack(anchor="w")
         def follow(_=None):
             download()
             return "break"

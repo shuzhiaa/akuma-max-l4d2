@@ -218,6 +218,97 @@ class WorkshopTests(unittest.TestCase):
                 w.search_items("", **options)
         self.assertFalse(self.sent)
 
+    def test_complete_official_facet_index_order_and_chinese_labels(self):
+        # Independently enumerated visible L4D2 facets on Valve's app-550 browse page.
+        expected = [
+            ("Survivors", "Survivors|Bill|Francis|Louis|Zoey|Coach|Ellis|Nick|Rochelle"),
+            ("Infected", "Common Infected|Special Infected|Boomer|Charger|Hunter|Jockey|Smoker|Spitter|Tank|Witch"),
+            ("Game Content", "Campaigns|Weapons|Items|Sounds|Scripts|UI|Miscellaneous|Models|Textures"),
+            ("Game Modes", "Single Player|Co-op|Versus|Scavenge|Survival|Realism|Realism Versus|Mutations"),
+            ("Weapons", "Grenade Launcher|M60|Melee|Pistol|Rifle|Shotgun|SMG|Sniper|Throwable"),
+            ("Items", "Adrenaline|Defibrillator|Medkit|Pills|Other"),
+        ]
+        self.assertEqual(list(w.STEAM_TAG_GROUPS), [group for group, _ in expected])
+        self.assertEqual(list(w.STEAM_GROUP_LABELS), list(w.STEAM_TAG_GROUPS))
+        leaves = []
+        for group, members in expected:
+            selected = tuple(members.split("|"))
+            self.assertEqual(w.STEAM_TAG_GROUPS[group], selected)
+            self.assertRegex(w.STEAM_GROUP_LABELS[group], "[\u3400-\u9fff]")
+            leaves.extend(selected)
+        self.assertEqual(len(leaves), len(set(leaves)))
+        self.assertEqual(len(leaves), 50)
+        self.assertEqual(set(leaves), set(w.STEAM_TAGS))
+        self.assertTrue(all(w.STEAM_TAGS[k] != k for k in leaves))
+        for leaf in leaves:
+            self.assertRegex(w.STEAM_TAGS[leaf], "[\u3400-\u9fff]")
+        self.assertEqual(w.STEAM_TAGS["Shotgun"], "霰弹枪")
+        self.assertFalse(self.sent)
+
+    def test_every_leaf_is_searchable_alone_and_no_parent_is_implied(self):
+        # Actual transport is intercepted by setUp; every response here is synthetic.
+        with patch.dict(os.environ, {w.KEY_ENV: "test-not-a-steam-key"}):
+            for members in w.STEAM_TAG_GROUPS.values():
+                for leaf in members:
+                    with self.subTest(leaf=leaf):
+                        as_one = w.browse_url("test", tag=leaf)
+                        as_list = w.browse_url("test", tags=[leaf])
+                        self.assertEqual(as_one, as_list)
+                        self.assertEqual(parse_qs(urlsplit(as_list).query)["requiredtags[]"], [leaf])
+                        self.queue.append({"total": 0})
+                        self.assertEqual(w.search_items("test", tags=(leaf,)), [])
+                        opts = json.loads(parse_qs(urlsplit(self.sent[-1][0].full_url).query)["input_json"][0])
+                        self.assertEqual(opts["requiredtags"], [leaf])
+                        self.assertIs(opts["match_all_tags"], True)
+                        self.assertEqual(opts["search_text"], "test")
+        self.assertEqual(len(self.sent), 50)
+
+    def test_multiple_facets_are_separate_wire_fields_and_keyword_is_unchanged(self):
+        chosen = ["Shotgun", "Single Player", "Sounds", "Shotgun"]
+        selection = ["Shotgun", "Single Player", "Sounds"]
+        q = "合成样例 + A&B#1"
+        params = parse_qs(urlsplit(w.browse_url(q, tags=chosen, sort="updated")).query)
+        self.assertEqual(params["requiredtags[]"], selection)
+        self.assertEqual(params["searchtext"], [q])
+        self.assertEqual(params["browsesort"], ["lastupdated"])
+        self.assertEqual(params["appid"], ["550"])
+        self.queue.append({"total": 0})
+        with patch.dict(os.environ, {w.KEY_ENV: "test-not-a-steam-key"}):
+            self.assertEqual(w.search_items(q, tags=chosen, sort="updated"), [])
+        opts = json.loads(parse_qs(urlsplit(self.sent[0][0].full_url).query)["input_json"][0])
+        self.assertEqual((opts["requiredtags"], opts["search_text"], opts["query_type"]),
+                         (selection, q, 21))
+        self.assertIs(opts["match_all_tags"], True)
+        self.assertEqual(chosen, ["Shotgun", "Single Player", "Sounds", "Shotgun"])
+
+    def test_all_means_clear_and_collection_with_no_tags_still_searches(self):
+        for collection in (True, False):
+            web = parse_qs(urlsplit(w.browse_url("测试", collection, tags=[])).query)
+            self.assertNotIn("requiredtags[]", web)
+            self.assertEqual(web["section"], ["collections" if collection else "readytouseitems"])
+            self.queue.append({"total": 0})
+            with patch.dict(os.environ, {w.KEY_ENV: "test-not-a-steam-key"}):
+                self.assertEqual(w.search_items("测试", collection, tags=()), [])
+            opts = json.loads(parse_qs(urlsplit(self.sent[-1][0].full_url).query)["input_json"][0])
+            self.assertNotIn("requiredtags", opts)
+            self.assertNotIn("match_all_tags", opts)
+            self.assertEqual(opts["filetype"], 1 if collection else 0)
+
+    def test_rejects_ambiguous_fake_or_non_item_facets_before_any_request(self):
+        examples = [
+            {"tag": "Pistol", "tags": ["Shotgun"]}, {"tags": "Shotgun"},
+            {"tags": None}, {"tags": {"Shotgun"}}, {"tags": [None]}, {"tags": [["Pistol"]]},
+            {"tags": ["Shotgun", "invented-facet"]}, {"tags": ["shotgun"]}, {"tags": ["霰弹枪"]},
+            {"tags": ["Game Content"]}, {"tags": ["Game Modes"]}, {"tags": ["Infected"]},
+            {"tags": ["Pistol&requiredtags[]=Shotgun"]}, {"tags": [""]},
+            {"tags": ["Sounds"] * 257}, {"collections": True, "tags": ["Survivors"]},
+        ]
+        for kwargs in examples:
+            with self.subTest(kwargs=kwargs):
+                with self.assertRaises(w.WorkshopInputError): w.browse_url("sample", **kwargs)
+                with self.assertRaises(w.WorkshopInputError): w.search_items("sample", **kwargs)
+        self.assertFalse(self.sent)
+
     def test_preserves_source_tags_description_and_exact_chinese_url(self):
         self.queue.append(files(file_row(19, "  Asset  ",
             description="Line A\n[b]Line B[/b]", tags=[{"tag": "Scripts"}, {"tag": "Odd actual tag"}, {"tag": "Scripts"}])))

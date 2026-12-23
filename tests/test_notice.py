@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from akuma_max import __author__, __version__
+from akuma_max import PUBLIC_VERSION, __author__, __version__
 from akuma_max.__main__ import main, smoke
 from akuma_max.notice import NOTES, NOTICE_REVISION
 from akuma_max.state import Preferences, load_preferences, save_preferences, read_notice_revision, write_notice_revision
@@ -90,6 +90,28 @@ class NoticeTests(unittest.TestCase):
         self.assertFalse((self.profile/"settings.json").exists())
         launch()
         self.assertIsNone(seen[1])
+
+    def test_020_notice_stays_dismissed_with_current_official_download(self):
+        write_notice_revision(self.profile, "0.2.0")
+        root, app = self.workspace()
+        try:
+            app.arm_first_run_notice(); root.update()
+            self.assertIsNone(app.notice)
+            self.assertEqual(read_notice_revision(self.profile), "0.2.0")
+            app.about_button.invoke()
+            def labels(widget):
+                for child in widget.winfo_children():
+                    if isinstance(child, tk.Label):
+                        yield str(child.cget("text"))
+                    yield from labels(child)
+            copy = "\n".join(labels(app.notice.window))
+            self.assertIn(f"本版便携包：GitHub v{PUBLIC_VERSION}", copy)
+            self.assertNotIn("本机工程", copy)
+            app.show("updates")
+            self.assertIn("本项目 GitHub Releases", "\n".join(labels(app.views["updates"].frame)))
+            self.assertFalse(app.work.records())
+        finally:
+            app.close()
 
     def test_prior_settings_preserved_and_sidebar_reopens_once(self):
         save_preferences(self.profile, Preferences(keywords="我的词",favorites=["127.0.0.1:27015"]))
@@ -188,5 +210,6 @@ class NoticeTests(unittest.TestCase):
             report=smoke(self.profile)
         self.assertTrue(report["ok"])
         self.assertEqual(report["network_requests"],0)
+        self.assertEqual((report["version"],report["public_download_version"]),(__version__,PUBLIC_VERSION))
         self.assertEqual(len(report["pages"]),8)
         self.assertFalse(self.profile.exists())

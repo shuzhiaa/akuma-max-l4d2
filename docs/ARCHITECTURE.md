@@ -1,6 +1,6 @@
 # 架构、接口与数据流
 
-这是从需求出发独立实现的源码树。没有提取、翻译或改名其他工具的代码、资产或二进制。运行时只用 Python 标准库及 Tcl/Tk；Windows 打包和原始许可说明见 [WINDOWS-BUILD.md](WINDOWS-BUILD.md)。
+本说明对应 [v0.2.1 正式版](https://github.com/shuzhiaa/akuma-max-l4d2/releases/tag/v0.2.1)；程序内的便携包下载链接和 README 均指向该版 Windows x64 ZIP。这是从需求出发独立实现的源码树。没有提取、翻译或改名其他工具的代码、资产或二进制。运行时只用 Python 标准库及 Tcl/Tk；Windows 打包和原始许可说明见 [WINDOWS-BUILD.md](WINDOWS-BUILD.md)。
 
 ## 模块边界
 
@@ -20,8 +20,10 @@
 启动或切页不会查询任何服务、发送遥测、自动扫描游戏或预加载在线图片。这不代表 Steam、操作系统或浏览器也没有自己的网络活动。打开外部链接时，目的站会看到浏览器自己提供的正常访问信息。
 
 1. **服务器**：「载入房间」访问 [srcdslist 社区 API](https://srcdslist.com/api) 的指定 L4D2 模式，只读有限条目，不取玩家资料或缩略图；它不是 Valve 官方目录。手动单服查询目标是所选服务器的查询端口；选用「同 IP」只向 [Valve GetServersAtAddress](https://partner.steamgames.com/doc/webapi/ISteamApps#GetServersAtAddress) 提交指定的公网 IPv4。要求出版商密钥和安全服务端的 [GetServerList](https://partner.steamgames.com/doc/webapi/ISteamApps#GetServerList) 不在桌面端调用。
-2. **创意工坊**：无密钥 [GetPublishedFileDetails / GetCollectionDetails](https://partner.steamgames.com/doc/webapi/ISteamRemoteStorage#GetPublishedFileDetails) 读取物品元数据和合集的直接成员，不递归下载。可选 [QueryFiles](https://partner.steamgames.com/doc/webapi/IPublishedFileService#QueryFiles) 使用进程内的 Steam Web API 用户密钥，按标签、关键词与排序获取首批结果，并按物品 ID 配对简中字段。仅当 Steam 回包的语言标记明确为简中（6）且文字有别于原字段时，才另列对应内容。标签值依据[本游戏官方工坊](https://steamcommunity.com/workshop/browse/?appid=550)，不是把本地分类当成查询词。Steam 返回的物品标签按来源保留，不保证穷尽全部官方类别。适用 [Steam Web API 条款](https://steamcommunity.com/dev/apiterms)。打开 Steam 物品页不会自动订阅。
+2. **创意工坊**：无密钥 [GetPublishedFileDetails / GetCollectionDetails](https://partner.steamgames.com/doc/webapi/ISteamRemoteStorage#GetPublishedFileDetails) 读取物品元数据和合集的直接成员，不递归下载。可选 [QueryFiles](https://partner.steamgames.com/doc/webapi/IPublishedFileService#QueryFiles) 使用进程内的 Steam Web API 用户密钥，按标签、关键词与排序获取首批结果，并按物品 ID 配对简中字段。仅当 Steam 回包的语言标记明确为简中（6）且文字有别于原字段时，才另列对应内容。标签值依据[本游戏官方工坊](https://steamcommunity.com/workshop/browse/?appid=550)，不是把本地分类当成查询词。0.2.1 映射核实到的 6 个分组和 50 个筛选值；中文只用于显示，发出的仅是所选叶标签的 Steam 英文原值，不会把组名、中文枪名或文件名当成过滤值。Steam 返回的物品标签按来源保留；平台今后可能调整可用选项。适用 [Steam Web API 条款](https://steamcommunity.com/dev/apiterms)。打开 Steam 物品页不会自动订阅。
 3. **翻译**：本机术语提示是静态词表，不是机器翻译。线上操作要求字段来自 app 550 且 Steam 明确给出公开可见性；未知、仅凭链接可见、其他游戏及不存在真实来源文字的记录不提交。每次显示接收方、字段和字符数；确认后仅提交这条原始标题/说明至 [DeepL 官方翻译端点](https://developers.deepl.com/api-reference/translate/request-translation)，不提交 ID、个人路径、本地文件名、配置或游戏文件。同一记录的原文始终保留；输出及密钥均不写盘。按[官方鉴权说明](https://developers.deepl.com/docs/getting-started/auth)，Free/Pro 使用自己的进程环境密钥和官方 HTTPS 接口；不向镜像/重定向发送凭据，不因超时自动重复可能计费的请求。
+**Steam 好友页**：不读取好友列表、玩家 Steam ID、状态或凭据。只有单击按钮时才将固定的[Steam 官方好友与聊天页](https://steamcommunity.com/chat/)交给系统浏览器。大厅没有房间守卫/防火墙后台服务。
+
 4. **软件更新**：只查询 [本项目最新稳定 Release](https://docs.github.com/en/rest/releases/releases#get-the-latest-release)，忽略草稿和预发布，不需要个人账户或令牌。诊断只检查本项目发布页、官方 API 和实际存在的对应 Windows 便携包；没有可测试的包不等于下载节点故障。下载只能选择固定仓库、对应版本/架构的已发布 ZIP；允许的两条传输路径均为 [GitHub Release Assets](https://docs.github.com/en/rest/releases/assets#get-a-release-asset) 的官方地址及其受限官方内容节点，不接入第三方代理。获取 GitHub 的 sha256 摘要或同一发行的 `SHA256SUMS.txt` 精确条目；下载时检查大小及 SHA-256，失败/取消只清理临时文件，目标同名则不覆盖。校验值来自与发行文件相同的 GitHub 信任来源，不是独立作者签名；不验证 GitHub 外获取的文件。下载不升级当前进程、不解压、不自动运行。README/须知的直达链接交给浏览器时，本应用无法代浏览器进行校验。
 5. **第三方实用资源**：所列资料均为静态；来源、近期实质维护记录、核查日期、适用对象和各自许可见[首页](../README.md)。选择某一条只在本机读说明；手动点「原项目/发布/证据」才将对应的准确 HTTPS 地址交予浏览器。不会拉取 CFG、镜像、二进制、脚本或遥测，不会把第三方自动纳入 MIT。
 

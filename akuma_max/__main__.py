@@ -7,7 +7,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from . import __version__
+from . import PUBLIC_VERSION, __version__
 
 
 def smoke(data_root):
@@ -17,7 +17,7 @@ def smoke(data_root):
     from . import assets, mods, servers, workshop, translation, updates
     from .ui import PAGES, Workspace
     bindings = {
-        servers: ("normalize_address","query_server","filter_servers","parse_addresses","discover_servers","discover_server_rows","community_servers"),
+        servers: ("normalize_address","query_server","filter_servers","parse_addresses","discover_servers","discover_server_rows","community_servers","normalize_public_ipv4","rpg_evidence"),
         workshop: ("get_item","get_collection","browse_url","search_items","steam_client_url","chinese_item_url"),
         translation: ("annotate_terms","provider_host","public_item_texts","translate_public_item"),
         updates: ("check_update","probe_nodes","download_update"),
@@ -41,9 +41,11 @@ def smoke(data_root):
                 root.update_idletasks()
                 if app.current != key or app.views[key].frame.winfo_manager() != "pack":
                     raise RuntimeError(f"View failed: {key}")
+            if len(workshop.STEAM_TAG_GROUPS) != 6 or len(workshop.STEAM_TAGS) != 50:
+                raise RuntimeError("Unexpected Workshop facet inventory")
             if app.work.records() or unexpected.call_count:
                 raise RuntimeError("Unexpected operation during startup")
-            return {"ok": True, "version": __version__, "pages": [p[0] for p in PAGES], "network_requests": unexpected.call_count}
+            return {"ok": True, "version": __version__, "pages": [p[0] for p in PAGES], "network_requests": unexpected.call_count, "public_download_version": PUBLIC_VERSION, "steam_tag_groups": len(workshop.STEAM_TAG_GROUPS), "steam_tags": len(workshop.STEAM_TAGS)}
     finally:
         if app is not None:
             app.close()

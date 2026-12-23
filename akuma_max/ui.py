@@ -10,13 +10,13 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from urllib.parse import urlsplit
 
-from . import PORTABLE_URL, __author__, __version__
+from . import STEAM_FRIENDS_URL, PORTABLE_URL, PUBLIC_VERSION, __author__, __version__
 from .jobs import WorkQueue
 from .state import load_preferences, save_preferences, read_wallpaper, read_notice_revision, write_notice_revision
 from .widgets import ACCENT, BG, DIM, FIELD, FONT, INK, LINE, MUTED, PANEL, RAIL, TEXT, Table, button, hint, label, row
 
 PAGES = (
-    ("servers", "服务器", "SERVER DIRECTORY", "查询房间状态，按人数或屏蔽词筛选。"),
+    ("servers", "联机大厅", "SERVER DIRECTORY", "查询房间与延迟，或在 Steam 好友页查看对方公开的动态。"),
     ("workshop", "创意工坊", "WORKSHOP INDEX", "使用 Steam 标签检索公开作品，保留原文并按需查看中文辅助。"),
     ("mods", "本地模组", "LOCAL ADD-ONS", "只读识别本地资源类别，查看判断依据，再决定是否修改。"),
     ("assets", "关卡图片", "MAP ARTWORK", "查看章节预览图，用自己的图片制作可还原的附加包。"),
@@ -34,6 +34,7 @@ class Workspace:
         self.work = WorkQueue()
         self.callbacks = {}
         self.end_callbacks = {}
+        self.current_callbacks = {}
         self.labels = {}
         self.job_sig = None
         self.poll_token = None
@@ -222,19 +223,25 @@ class Workspace:
             return True
         return False
 
-    def submit(self, label_text, key, action, done=lambda _: None, *, writes=False, on_end=None):
+    def submit(self, label_text, key, action, done=lambda _: None, *, writes=False, on_end=None, is_current=None):
         try:
             idx = self.work.submit(label_text, key, action, writes)
         except ValueError as exc:
             self.set_status(exc)
             return None
         self.callbacks[idx], self.labels[idx] = done, label_text
+        if is_current is not None:
+            self.current_callbacks[idx] = is_current
         if on_end:
             self.end_callbacks[idx] = on_end
         self.set_status(f"已加入队列：{label_text}")
+        if self.poll_token:
+            self.root.after_cancel(self.poll_token)
+        self.poll_token = self.root.after(12, self._poll)
         return idx
 
     def _poll(self):
+        self.poll_token = None
         while True:
             try:
                 idx, state, payload = self.work.events.get_nowait()
@@ -243,15 +250,17 @@ class Workspace:
             ended = self.end_callbacks.pop(idx, None)
             name = self.labels.pop(idx, "任务")
             done = self.callbacks.pop(idx, None)
-            if state == "已完成" and done:
+            predicate = self.current_callbacks.pop(idx, None)
+            current = predicate is None or predicate()
+            if current and state == "已完成" and done:
                 self.set_status(f"已完成：{name}")
                 try:
                     done(payload)
                 except Exception as exc:
                     self.set_status(f"显示结果失败：{exc}")
-            elif state == "失败":
+            elif current and state == "失败":
                 self.set_status(f"{name}失败：{payload}")
-            elif state == "已取消":
+            elif current and state == "已取消":
                 self.set_status(f"已取消：{name}")
             if ended:
                 try:
@@ -265,14 +274,17 @@ class Workspace:
             busy = sum(r.state in {"等候中","处理中"} for r in rec)
             self.job_label.set(f"队列 · {busy}")
             self.job_sig = sig
-        self.poll_token = self.root.after(110, self._poll)
+        if self.poll_token is None and not self._closing:
+            self.poll_token = self.root.after(20 if self.callbacks else 160, self._poll)
 
     def open_link(self, url):
         try:
             parts = urlsplit(url)
             official_release = bool(re.fullmatch(r"https://github\.com/shuzhiaa/akuma-max-l4d2/releases(?:/tag/[vV]?[0-9]{1,8}\.[0-9]{1,8}\.[0-9]{1,8})?/?", url))
             from .updates_ui import verified_resource_url
-            if (parts.scheme == "https" and parts.netloc == "steamcommunity.com") or official_release or url == PORTABLE_URL or verified_resource_url(url):
+            workshop_page = (parts.scheme == "https" and parts.netloc == "steamcommunity.com"
+                             and not parts.fragment and parts.path.rstrip("/") in {"/workshop/browse", "/sharedfiles/filedetails", "/workshop/filedetails"})
+            if workshop_page or url == STEAM_FRIENDS_URL or official_release or url == PORTABLE_URL or verified_resource_url(url):
                 if not webbrowser.open(url, new=2):
                     raise OSError("未找到默认浏览器。")
             elif os.name == "nt" and (url == "steam://open/servers" or re.fullmatch(r"steam://url/CommunityFilePage/[0-9]+", url)
@@ -280,7 +292,12 @@ class Workspace:
                 os.startfile(url)
             else:
                 raise ValueError("未识别或未获准的官方链接 / 项目地址，未打开。")
-            self.set_status("已交给浏览器从 GitHub 下载。请核对发布页 SHA256SUMS.txt，完整解压后使用。" if url == PORTABLE_URL else "已交给浏览器或 Steam 打开；请在对应窗口完成操作。")
+            if url == STEAM_FRIENDS_URL:
+                self.set_status("已请求浏览器打开 Steam 好友页。好友和游戏动态是否可见取决于登录与隐私设置。")
+            elif url == PORTABLE_URL:
+                self.set_status(f"已请求浏览器下载 GitHub v{PUBLIC_VERSION} 便携包。下载完成后请核对该版 SHA256SUMS.txt。")
+            else:
+                self.set_status("已交给浏览器或 Steam 打开；请在对应窗口完成操作。")
         except (OSError, ValueError) as exc:
             self.set_status(f"无法打开：{exc}")
 

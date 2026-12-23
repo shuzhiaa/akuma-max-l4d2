@@ -12,7 +12,7 @@ from pathlib import Path
 from unittest.mock import patch
 from urllib.parse import parse_qs,urlsplit
 
-from akuma_max import PORTABLE_URL, __version__, mods, resources, updates, workshop
+from akuma_max import PORTABLE_URL, PUBLIC_VERSION, __version__, mods, resources, updates, workshop
 from akuma_max.ui import Workspace
 from akuma_max.updates_ui import verified_resource_url
 
@@ -61,23 +61,24 @@ class DesktopV2(unittest.TestCase):
 
     def test_workshop_uses_only_verified_tag_values_and_separates_collections(self):
         p=self.app.views["workshop"]
-        self.assertEqual(set(p.tags.values()),{"",*workshop.STEAM_TAGS})
-        p.tag.set(next(lbl for lbl,key in p.tags.items() if key=="Weapons"))
+        facets=p.facets
+        self.assertEqual(set(facets.options.values()),set(workshop.STEAM_TAGS))
+        facets.leaf.set(next(lbl for lbl,key in facets.options.items() if key=="Weapons"));facets.pick()
         p.query.set("a & b")
-        p.sort.set(workshop.SORTS["updated"])
+        p.facets.sort.set(workshop.SORTS["updated"])
         with patch.object(self.app,"open_link") as browser:
             p.browse();params=parse_qs(urlsplit(browser.call_args.args[0]).query)
             self.assertEqual(params["requiredtags[]"],["Weapons"])
             self.assertIn("a & b",str(params))
             p.collections.set(True);p.sync_collection()
-            self.assertEqual(str(p.tag_box.cget("state")),"disabled")
+            self.assertEqual(str(p.facets.tag_box.cget("state")),"disabled")
             p.browse();self.assertNotIn("requiredtags[]",parse_qs(urlsplit(browser.call_args.args[0]).query))
 
     def test_native_search_displays_returned_tags_not_filename_guesses(self):
         p=self.app.views["workshop"];p.query.set("test")
         with patch("akuma_max.workshop.search_items",return_value=[self.fixture()]) as remote, patch("akuma_max.translation.translate_public_item") as deepl:
             p.search();self.drain()
-            remote.assert_called_once_with("test",False,tag="",sort="default")
+            remote.assert_called_once_with("test",False,tags=(),sort="default")
             self.assertEqual(p.table.lookup["0"]["tag_display"],"战役、Custom example tag")
             deepl.assert_not_called()
 
@@ -161,8 +162,8 @@ class DesktopV2(unittest.TestCase):
 
     def test_download_requires_verified_asset_folder_and_current_approval(self):
         p=self.app.views["updates"];self.app.show("updates")
-        asset=updates.Asset("AkumaMax-0.2.1-Windows-x64.zip",1000,"https://github.com/shuzhiaa/akuma-max-l4d2/releases/download/v0.2.1/AkumaMax-0.2.1-Windows-x64.zip","1"*64,"GitHub API")
-        result=updates.CheckResult("newer","v0.2.1",updates.RELEASES_URL+"/tag/v0.2.1",asset,"测试用资产",28)
+        asset=updates.Asset(f"AkumaMax-{PUBLIC_VERSION}-Windows-x64.zip",1000,PORTABLE_URL,"1"*64,"GitHub API")
+        result=updates.CheckResult("current",f"v{PUBLIC_VERSION}",updates.RELEASES_URL+f"/tag/v{PUBLIC_VERSION}",asset,"测试用资产",28)
         with patch("akuma_max.updates.check_update",return_value=result):
             p.check();self.drain()
         self.assertEqual(str(p.save_button.cget("state")),"normal")
@@ -209,6 +210,7 @@ class DesktopV2(unittest.TestCase):
             sheet.download_link.event_generate("<Button-1>",x=4,y=4)
             self.root.update()
             browser.assert_called_once_with(PORTABLE_URL,new=2)
-            self.assertEqual(PORTABLE_URL,f"https://github.com/shuzhiaa/akuma-max-l4d2/releases/download/v{__version__}/AkumaMax-{__version__}-Windows-x64.zip")
+            self.assertIn(f"GitHub v{PUBLIC_VERSION} 便携包",self.app.status.get())
+            self.assertEqual(PORTABLE_URL,f"https://github.com/shuzhiaa/akuma-max-l4d2/releases/download/v{PUBLIC_VERSION}/AkumaMax-{PUBLIC_VERSION}-Windows-x64.zip")
             self.app.open_link(PORTABLE_URL+"?other=1");self.assertEqual(browser.call_count,1)
             self.assertIs(self.app.notice,sheet)
