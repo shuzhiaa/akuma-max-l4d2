@@ -76,7 +76,7 @@ class WorkshopTests(unittest.TestCase):
         url = urlsplit(w.browse_url(query, collections=True))
         self.assertEqual((url.scheme, url.netloc, url.path), ("https", "steamcommunity.com", "/workshop/browse/"))
         self.assertEqual(parse_qs(url.query), {"appid": ["550"], "section": ["collections"],
-                                              "searchtext": [query], "browsesort": ["textsearch"]})
+                                              "searchtext": [query], "browsesort": ["textsearch"], "l": ["schinese"]})
         self.assertEqual(parse_qs(urlsplit(w.browse_url()).query)["section"], ["readytouseitems"])
         for bad in [None, "a" * 257, "a\x00b"]:
             with self.assertRaises(w.WorkshopInputError):
@@ -88,8 +88,11 @@ class WorkshopTests(unittest.TestCase):
                                          file_url="https://invalid.example/no-use")))
         with patch.dict(os.environ, {w.KEY_ENV: "sample-never-sent"}):
             row = w.get_item("18")
-        self.assertEqual(row, {"id": "18", "title": "门 港", "app_id": 550,
-                               "url": "https://steamcommunity.com/sharedfiles/filedetails/?id=18"})
+        self.assertEqual((row["id"], row["title"], row["app_id"], row["url"]),
+                         ("18", "门 港", 550, "https://steamcommunity.com/sharedfiles/filedetails/?id=18"))
+        self.assertEqual(row["original_title"], "  门\n港 ")
+        self.assertEqual(row["description"], "")
+        self.assertNotIn("file_url", row)
         req, timeout = self.sent[0]
         self.assertEqual(req.full_url, "https://api.steampowered.com/ISteamRemoteStorage/GetPublishedFileDetails/v1/")
         self.assertEqual(req.get_method(), "POST")
@@ -113,6 +116,20 @@ class WorkshopTests(unittest.TestCase):
                 w.get_item("20")
         self.queue.append(files(file_row(20, visibility="3")))
         self.assertEqual(w.get_item("20")["id"], "20")
+
+    def test_retains_positive_public_unlisted_and_absent_visibility_for_downstream_privacy(self):
+        for attrs, expected in [({}, None), ({"visibility": 0}, 0), ({"visibility": "0"}, 0),
+                                ({"visibility": 3}, 3), ({"visibility": "3"}, 3)]:
+            self.queue.append(files(file_row(20, "", description="Publicly retrievable source", **attrs)))
+            row = w.get_item("20")
+            self.assertIn("visibility", row)
+            self.assertEqual(row["visibility"], expected)
+            self.assertEqual(row["original_title"], "")
+            self.assertTrue(row["title"])  # display fallback is intentionally separate
+        for raw in (1, 2, 4, True, False, "unknown"):
+            self.queue.append(files(file_row(20, visibility=raw)))
+            with self.assertRaisesRegex(w.WorkshopError, "公开"):
+                w.get_item("20")
 
     def test_collection_orders_deduplicates_and_filters_unavailable_and_other_games(self):
         self.queue.extend([
@@ -181,9 +198,54 @@ class WorkshopTests(unittest.TestCase):
         self.assertEqual((opts["appid"], opts["filetype"], opts["query_type"], opts["numperpage"]),
                          (550, 1, 12, 30))
         self.assertEqual(opts["search_text"], "地铁 & key=?")
-        self.assertTrue(opts["ids_only"])
+        self.assertFalse(opts["ids_only"])
+        self.assertEqual(opts["language"], 6)
         self.assertNotIn(sample_key, dict(self.sent[1][0].header_items()).values())
         self.assertIsNone(w._NoRedirect().redirect_request(None, None, 302, "redirect", {}, "https://invalid.example"))
+
+    def test_official_tags_are_facets_and_sorts_not_implicit_search_words(self):
+        for tag in w.STEAM_TAGS:
+            params = parse_qs(urlsplit(w.browse_url("港", tag=tag, sort="updated")).query)
+            self.assertEqual(params["requiredtags[]"], [tag])
+            self.assertEqual(params["searchtext"], ["港"])
+            self.assertEqual(params["browsesort"], ["lastupdated"])
+        self.assertEqual(parse_qs(urlsplit(w.browse_url(sort="recent")).query)["browsesort"], ["mostrecent"])
+        self.assertEqual(parse_qs(urlsplit(w.browse_url(sort="subscribers")).query)["browsesort"], ["totaluniquesubscribers"])
+        for options in ({"tag": "未知细分"}, {"collections": True, "tag": "Sounds"}, {"sort": "bogus"}):
+            with self.assertRaises(w.WorkshopInputError):
+                w.browse_url(**options)
+            with self.assertRaises(w.WorkshopInputError):
+                w.search_items("", **options)
+        self.assertFalse(self.sent)
+
+    def test_preserves_source_tags_description_and_exact_chinese_url(self):
+        self.queue.append(files(file_row(19, "  Asset  ",
+            description="Line A\n[b]Line B[/b]", tags=[{"tag": "Scripts"}, {"tag": "Odd actual tag"}, {"tag": "Scripts"}])))
+        got = w.get_item("19")
+        self.assertEqual((got["original_title"], got["description"]), ("  Asset  ", "Line A\n[b]Line B[/b]"))
+        self.assertEqual(got["tags"], ["Scripts", "Odd actual tag"])
+        self.assertEqual((got["steam_title_zh"], got["steam_description_zh"]), ("", ""))
+        self.assertEqual(w.chinese_item_url("0019"), "https://steamcommunity.com/sharedfiles/filedetails/?id=19&l=schinese")
+
+    def test_search_separates_requested_steam_locale_from_original_or_fallback(self):
+        self.queue.extend([{"publishedfiledetails": [
+            {"publishedfileid": "53", "title": "渡轮", "file_description": "船舱\n往前走。", "language": 6},
+            {"publishedfileid": "54", "title": "Alternate English bridge", "file_description": "Still English."},
+            {"publishedfileid": "55", "title": "Not a verified zh locale", "language": 0},
+            {"publishedfileid": "56", "title": "Same words", "file_description": "Same.", "language": 6}]},
+            files(file_row(53, "Ferry", description="Cabin\nGo on.", tags=[{"tag":"Campaigns"}]),
+                  file_row(54, "Bridge", description="Up the hill."), file_row(55, "Original"),
+                  file_row(56, "Same words", description="Same."))])
+        with patch.dict(os.environ, {w.KEY_ENV: "offline-key"}):
+            rows = w.search_items("开场", tag="Campaigns", sort="recent")
+        opts = json.loads(parse_qs(urlsplit(self.sent[0][0].full_url).query)["input_json"][0])
+        self.assertEqual((opts["requiredtags"], opts["query_type"], opts["search_text"], opts["language"]),
+                         (["Campaigns"], 1, "开场", 6))
+        self.assertTrue(opts["match_all_tags"])
+        self.assertEqual((rows[0]["original_title"], rows[0]["description"]), ("Ferry", "Cabin\nGo on."))
+        self.assertEqual((rows[0]["steam_title_zh"], rows[0]["steam_description_zh"]), ("渡轮","船舱\n往前走。"))
+        for row in rows[1:]:
+            self.assertFalse(row["steam_title_zh"] or row["steam_description_zh"])
 
     def test_search_missing_key_empty_results_and_limit(self):
         with patch.dict(os.environ, {}, clear=True), self.assertRaisesRegex(w.WorkshopError, "网页搜索"):

@@ -14,11 +14,13 @@ def smoke(data_root):
     """Build the actual view tree; never open browser windows or send network requests."""
     import tkinter as tk
     from unittest.mock import patch
-    from . import assets, mods, servers, workshop
+    from . import assets, mods, servers, workshop, translation, updates
     from .ui import PAGES, Workspace
     bindings = {
-        servers: ("normalize_address","query_server","filter_servers","parse_addresses","discover_servers","community_servers"),
-        workshop: ("get_item","get_collection","browse_url","search_items","steam_client_url"),
+        servers: ("normalize_address","query_server","filter_servers","parse_addresses","discover_servers","discover_server_rows","community_servers"),
+        workshop: ("get_item","get_collection","browse_url","search_items","steam_client_url","chinese_item_url"),
+        translation: ("annotate_terms","provider_host","public_item_texts","translate_public_item"),
+        updates: ("check_update","probe_nodes","download_update"),
         mods: ("list_mods","set_mod_enabled","restore_mod_backup"),
         assets: ("list_assets","preview_asset","preview_source","plan_replacement","apply_replacement","restore_backup"),
     }

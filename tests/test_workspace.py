@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import struct
+import gc
 import tempfile
 import threading
 import time
@@ -90,7 +91,18 @@ class QueueTests(unittest.TestCase):
 
 
 class DesktopInteractionTests(unittest.TestCase):
+    def release_views(self):
+        app = getattr(self, "app", None)
+        if app is not None:
+            app.work._thread.join(timeout=.3)
+        self.app = self.root = None
+        del app
+        gc.collect()
+
     def setUp(self):
+        # Tcl interpreters must be collected by the owning test thread, not a
+        # later test's worker at an arbitrary cyclic-GC threshold.
+        self.addCleanup(self.release_views)
         import tkinter as tk
         from akuma_max.ui import Workspace
         try:

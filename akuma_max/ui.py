@@ -10,17 +10,19 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from urllib.parse import urlsplit
 
-from . import __author__, __version__
+from . import PORTABLE_URL, __author__, __version__
 from .jobs import WorkQueue
 from .state import load_preferences, save_preferences, read_wallpaper, read_notice_revision, write_notice_revision
 from .widgets import ACCENT, BG, DIM, FIELD, FONT, INK, LINE, MUTED, PANEL, RAIL, TEXT, Table, button, hint, label, row
 
 PAGES = (
     ("servers", "服务器", "SERVER DIRECTORY", "查询房间状态，按人数或屏蔽词筛选。"),
-    ("workshop", "创意工坊", "WORKSHOP INDEX", "检索公开物品和合集；订阅交给 Steam。"),
-    ("mods", "本地模组", "LOCAL ADD-ONS", "先看文件与启用状态，再决定是否修改。"),
+    ("workshop", "创意工坊", "WORKSHOP INDEX", "使用 Steam 标签检索公开作品，保留原文并按需查看中文辅助。"),
+    ("mods", "本地模组", "LOCAL ADD-ONS", "只读识别本地资源类别，查看判断依据，再决定是否修改。"),
     ("assets", "关卡图片", "MAP ARTWORK", "查看章节预览图，用自己的图片制作可还原的附加包。"),
+    ("resources", "实用资源", "COMMUNITY TOOLS", "查看经过核实的社区项目；不会下载或安装外部工具。"),
     ("jobs", "操作队列", "OPERATIONS", "查看本次会话中由你发起的任务。"),
+    ("updates", "更新与连接", "UPDATES & NETWORK", "按需检查本项目的 GitHub 官方发布、连接状态和可验证的便携包。"),
     ("appearance", "外观设置", "APPEARANCE", "默认使用纯色；也可以预览自己的本地壁纸。"),
 )
 
@@ -31,6 +33,7 @@ class Workspace:
         self.prefs, notice = load_preferences(self.data)
         self.work = WorkQueue()
         self.callbacks = {}
+        self.end_callbacks = {}
         self.labels = {}
         self.job_sig = None
         self.poll_token = None
@@ -55,15 +58,15 @@ class Workspace:
         self.rail.pack(side="left", fill="y")
         self.rail.pack_propagate(False)
         brand = tk.Frame(self.rail, bg=RAIL)
-        brand.pack(fill="x", padx=18, pady=(25, 22))
+        brand.pack(fill="x", padx=18, pady=(16, 10))
         label(brand, "A / M", color=ACCENT, bg=RAIL, size=19, bold=True).pack(anchor="w")
         label(brand, "Akuma Max", bg=RAIL, size=14, bold=True).pack(anchor="w", pady=(3, 1))
         label(brand, "求生之路 2 工具箱", color=DIM, bg=RAIL, size=9).pack(anchor="w")
         self.nav = {}
         for i, (name, title, _, _) in enumerate(PAGES):
-            if i in (0, 4):
-                label(self.rail, "工作台" if i == 0 else "偏好与记录", color=DIM, bg=RAIL, size=9).pack(anchor="w", padx=18, pady=(12, 4))
-            b = tk.Button(self.rail, text=f"{i+1:02}    {title}", anchor="w", padx=14, pady=7,
+            if i in (0, 5):
+                label(self.rail, "工作台" if i == 0 else "偏好与记录", color=DIM, bg=RAIL, size=9).pack(anchor="w", padx=18, pady=(9, 3))
+            b = tk.Button(self.rail, text=f"{i+1:02}    {title}", anchor="w", padx=14, pady=5,
                           bg=RAIL, fg=MUTED, activebackground=FIELD, activeforeground=ACCENT,
                           highlightthickness=1, highlightbackground=RAIL, highlightcolor=ACCENT,
                           relief="flat", bd=0, font=(FONT, 10), command=lambda k=name: self.show(k))
@@ -103,8 +106,9 @@ class Workspace:
         self.canvas.bind("<Configure>", self._layout)
         from .online_ui import ServersPage, WorkshopPage
         from .local_ui import ModsPage, AssetsPage
+        from .updates_ui import UpdatesPage, ResourcesPage
         self.views = {k: cls(self) for k, cls in (("servers", ServersPage), ("workshop", WorkshopPage),
-                     ("mods", ModsPage), ("assets", AssetsPage), ("jobs", JobsPage), ("appearance", AppearancePage))}
+                     ("mods", ModsPage), ("assets", AssetsPage), ("resources", ResourcesPage), ("jobs", JobsPage), ("updates", UpdatesPage), ("appearance", AppearancePage))}
         if self.preview_path:
             try:
                 self.wallpaper(self.preview_path)
@@ -153,7 +157,7 @@ class Workspace:
             self._remember_notice = False
             if not self._closing:
                 self.about_button.focus_set()
-        self.notice = Notice(self.root, dismissed)
+        self.notice = Notice(self.root, dismissed, lambda:self.open_link(PORTABLE_URL))
         return self.notice
 
     def _layout(self, event=None):
@@ -218,13 +222,15 @@ class Workspace:
             return True
         return False
 
-    def submit(self, label_text, key, action, done=lambda _: None, *, writes=False):
+    def submit(self, label_text, key, action, done=lambda _: None, *, writes=False, on_end=None):
         try:
             idx = self.work.submit(label_text, key, action, writes)
         except ValueError as exc:
             self.set_status(exc)
             return None
         self.callbacks[idx], self.labels[idx] = done, label_text
+        if on_end:
+            self.end_callbacks[idx] = on_end
         self.set_status(f"已加入队列：{label_text}")
         return idx
 
@@ -234,6 +240,7 @@ class Workspace:
                 idx, state, payload = self.work.events.get_nowait()
             except queue.Empty:
                 break
+            ended = self.end_callbacks.pop(idx, None)
             name = self.labels.pop(idx, "任务")
             done = self.callbacks.pop(idx, None)
             if state == "已完成" and done:
@@ -246,6 +253,11 @@ class Workspace:
                 self.set_status(f"{name}失败：{payload}")
             elif state == "已取消":
                 self.set_status(f"已取消：{name}")
+            if ended:
+                try:
+                    ended(state, payload if state == "失败" else None)
+                except Exception as exc:
+                    self.set_status(f"显示任务状态失败：{exc}")
         rec = self.work.records()
         sig = tuple((r.number, r.state) for r in rec)
         if self.job_sig != sig:
@@ -258,15 +270,17 @@ class Workspace:
     def open_link(self, url):
         try:
             parts = urlsplit(url)
-            if parts.scheme == "https" and parts.netloc == "steamcommunity.com":
+            official_release = bool(re.fullmatch(r"https://github\.com/shuzhiaa/akuma-max-l4d2/releases(?:/tag/[vV]?[0-9]{1,8}\.[0-9]{1,8}\.[0-9]{1,8})?/?", url))
+            from .updates_ui import verified_resource_url
+            if (parts.scheme == "https" and parts.netloc == "steamcommunity.com") or official_release or url == PORTABLE_URL or verified_resource_url(url):
                 if not webbrowser.open(url, new=2):
                     raise OSError("未找到默认浏览器。")
             elif os.name == "nt" and (url == "steam://open/servers" or re.fullmatch(r"steam://url/CommunityFilePage/[0-9]+", url)
                                       or re.fullmatch(r"steam://connect/(?:\[[0-9A-Fa-f:]+\]|[a-zA-Z0-9.-]+):[0-9]{1,5}", url)):
                 os.startfile(url)
             else:
-                raise ValueError("未识别的 Steam 地址，未打开。")
-            self.set_status("已交给浏览器或 Steam 打开；请在对应窗口完成操作。")
+                raise ValueError("未识别或未获准的官方链接 / 项目地址，未打开。")
+            self.set_status("已交给浏览器从 GitHub 下载。请核对发布页 SHA256SUMS.txt，完整解压后使用。" if url == PORTABLE_URL else "已交给浏览器或 Steam 打开；请在对应窗口完成操作。")
         except (OSError, ValueError) as exc:
             self.set_status(f"无法打开：{exc}")
 

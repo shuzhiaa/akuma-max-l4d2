@@ -6,9 +6,9 @@ import tkinter as tk
 from time import strftime
 from tkinter import messagebox, ttk
 
-from . import servers, workshop
+from . import servers, workshop, translation
 from .ui import Page
-from .widgets import ACCENT, DIM, FIELD, FONT, MUTED, PANEL, TEXT, Table, button, field, hint, label, row
+from .widgets import ACCENT, DIM, FIELD, FONT, MUTED, PANEL, TEXT, ReadPanel, Table, button, detail_window, field, hint, label, row
 
 
 class ServersPage(Page):
@@ -223,69 +223,171 @@ class WorkshopPage(Page):
         super().__init__(app)
         self.query = tk.StringVar(app.root)
         self.id = tk.StringVar(app.root)
-        self.collections = tk.BooleanVar(app.root, value=False)
+        self.collections = tk.BooleanVar(app.root,value=False)
+        self.tag=tk.StringVar(app.root,value="全部")
+        self.tags={**{"全部":""},**{f"{label} · {key}":key for key,label in workshop.STEAM_TAGS.items()}}
+        self.sorts={label:k for k,label in workshop.SORTS.items()}
+        self.sort=tk.StringVar(app.root,value=workshop.SORTS["default"])
         self.count = tk.StringVar(app.root, value="数据来源：Steam 创意工坊  ·  App 550")
         self.revision = 0
         r = row(self.frame)
         label(r, "关键词").pack(side="left", padx=(0,7))
-        field(r, self.query, expand=True).bind("<Return>", lambda _: self.browse())
-        ttk.Checkbutton(r, text="合集", variable=self.collections).pack(side="left", padx=5)
-        button(r, "官方网页搜索 ↗", self.browse, primary=True)
-        button(r, "应用内搜索", self.search)
-        hint(self.frame, "网页搜索不需要 API Key；应用内关键词检索只在本机已配置可用的 Steam Web API 用户密钥时可用。", pady=(2,7))
-        r = row(self.frame)
-        label(r, "工坊 ID").pack(side="left", padx=(0,7))
-        field(r, self.id, expand=True).bind("<Return>", lambda _: self.lookup(False))
-        button(r, "查看物品", lambda: self.lookup(False))
-        button(r, "展开合集", lambda: self.lookup(True))
-        label(self.frame, textvariable=self.count, color=DIM, size=9).pack(anchor="w", pady=(7,0))
-        self.table = Table(self.frame, [("title","标题",360),("id","工坊 ID",168),("app_id","游戏 ID",84)],
-                            "尚未载入工坊物品。输入公开物品 / 合集的数字 ID，或打开官方网页搜索。")
-        r = row(self.frame)
-        button(r, "在 Steam 中查看 ↗", self.client)
-        button(r, "打开所选网页 ↗", self.website)
+        field(r,self.query,expand=True).bind("<Return>",lambda _:self.browse())
+        ttk.Checkbutton(r,text="合集",variable=self.collections,command=self.sync_collection).pack(side="left",padx=5)
+        button(r,"官方网页搜索 ↗",self.browse,primary=True)
+        button(r,"应用内搜索",self.search)
+        r=row(self.frame,pady=(3,2))
+        label(r,"Steam 标签").pack(side="left",padx=(0,6))
+        self.tag_box=ttk.Combobox(r,values=list(self.tags),state="readonly",textvariable=self.tag,width=18)
+        self.tag_box.pack(side="left",padx=(0,9))
+        label(r,"排序").pack(side="left",padx=(0,5))
+        ttk.Combobox(r,values=list(self.sorts),state="readonly",textvariable=self.sort,width=32).pack(side="left")
+        hint(self.frame,"筛选项只用 Steam 上真实存在的标签。合集不按成员标签推断分类；无 Web API 用户密钥可用官方网页。",pady=(3,5))
+        r=row(self.frame)
+        label(r,"工坊 ID").pack(side="left",padx=(0,7))
+        field(r,self.id,expand=True).bind("<Return>",lambda _:self.lookup(False))
+        button(r,"查看物品",lambda:self.lookup(False))
+        button(r,"展开合集",lambda:self.lookup(True))
+        label(self.frame,textvariable=self.count,color=DIM,size=9).pack(anchor="w",pady=(6,0))
+        self.table=Table(self.frame,[("title","Steam 原标题",285),("tag_display","条目自带的实际标签",215),("id","工坊 ID",140)],
+                         "尚未载入工坊物品。可输入公开 ID，或使用 Steam 官方网页搜索。")
+        self.table.tree.bind("<Double-1>",lambda _:self.detail())
+        r=row(self.frame)
+        button(r,"原文与中文辅助",self.detail,primary=True)
+        button(r,"在 Steam 中查看 ↗",self.client)
+        button(r,"Steam 中文页 ↗",self.website_zh)
+
+    def sync_collection(self):
+        self.tag_box.configure(state="disabled" if self.collections.get() else "readonly")
+        if self.collections.get():
+            self.tag.set("全部")
+
+    def filters(self):
+        return {"tag":"" if self.collections.get() else self.tags.get(self.tag.get(),""),
+                "sort":self.sorts.get(self.sort.get(),"default")}
 
     def browse(self):
         try:
-            self.app.open_link(workshop.browse_url(self.query.get().strip(), self.collections.get()))
-        except ValueError as exc:
+            self.app.open_link(workshop.browse_url(self.query.get().strip(),self.collections.get(),**self.filters()))
+        except (ValueError,workshop.WorkshopError) as exc:
             self.app.set_status(exc)
 
-    def run(self, name, key, task):
-        revision = self.revision + 1
-        def done(rows):
-            if revision != self.revision:
-                return
-            self.table.fill(rows, "没有项目可显示。它可能为空、已隐藏、不是本游戏的物品，或此搜索没有结果。")
-            self.count.set(f"数据来源：Steam 创意工坊  ·  本次显示 {len(rows)} 项")
-        if self.app.submit(name, key, task, done) is not None:
-            self.revision = revision
+    @staticmethod
+    def _known_tags(rec):
+        tags=rec.get("tags",())
+        return [str(t) for t in tags if isinstance(t,str) and t.strip()] if isinstance(tags,(list,tuple)) else []
 
-    def lookup(self, collection):
-        ident = self.id.get().strip()
+    def run(self,name,key,task):
+        revision=self.revision+1
+        def done(rows):
+            if revision != self.revision:return
+            entries=[]
+            for r in rows:
+                tags=self._known_tags(r)
+                display="、".join(workshop.STEAM_TAGS.get(t,t) for t in tags)
+                entries.append({**r,"tag_display":display or "未返回"})
+            self.table.fill(entries,"没有可显示的项目。可能没有匹配结果，或条目已隐藏/不适用于本游戏。")
+            self.count.set(f"数据来源：Steam 创意工坊  ·  本次显示 {len(entries)} 项")
+        if self.app.submit(name,key,task,done) is not None:self.revision=revision
+
+    def lookup(self,collection):
+        ident=self.id.get().strip()
         if not ident:
             self.app.set_status("请输入公开物品或合集的数字 ID。")
             return
-        action = (lambda: workshop.get_collection(ident)) if collection else (lambda: [workshop.get_item(ident)])
-        name = "展开 Steam 合集" if collection else "读取 Steam 物品"
-        self.run(name, name+ident, action)
+        action=(lambda:workshop.get_collection(ident)) if collection else (lambda:[workshop.get_item(ident)])
+        name="展开 Steam 合集" if collection else "读取 Steam 物品"
+        self.run(name,name+ident,action)
 
     def search(self):
-        text, groups = self.query.get().strip(), self.collections.get()
-        self.run("Steam 应用内搜索", f"search:{groups}:{text}", lambda: workshop.search_items(text, groups))
+        text,groups=self.query.get().strip(),self.collections.get()
+        options=self.filters()
+        self.run("Steam 应用内搜索",f"search:{groups}:{options['tag']}:{options['sort']}:{text}",
+                 lambda:workshop.search_items(text,groups,**options))
 
     def selected(self):
-        rec = self.table.selected()
-        if not rec:
-            self.app.set_status("请先选择一项工坊结果。")
+        rec=self.table.selected()
+        if not rec:self.app.set_status("请先选择一项工坊结果。")
         return rec
 
     def client(self):
-        rec = self.selected()
-        if rec:
-            self.app.open_link(workshop.steam_client_url(str(rec["id"])))
+        rec=self.selected()
+        if rec:self.app.open_link(workshop.steam_client_url(str(rec["id"])))
 
-    def website(self):
-        rec = self.selected()
-        if rec:
-            self.app.open_link(rec["url"])
+    def website_zh(self):
+        rec=self.selected()
+        if rec:self.app.open_link(workshop.chinese_item_url(str(rec["id"])))
+
+    def detail(self):
+        row_data=self.selected()
+        if not row_data:return None
+        return WorkshopDetail(self.app,row_data,self._known_tags(row_data))
+
+
+class WorkshopDetail:
+    """Only public fields from an already loaded Workshop record can reach the translation provider."""
+    def __init__(self,app,rec,tags):
+        self.app=app;self.item_id=str(rec["id"])
+        self.record=dict(rec)
+        source_title=rec.get("original_title")
+        self.title=source_title if isinstance(source_title,str) else ""
+        self.description=rec["description"] if isinstance(rec.get("description"),str) else ""
+        v=rec.get("visibility")
+        self.can_translate=type(v) is int and v==0
+        self.visibility_label="公开可列出" if self.can_translate else ("未列出 / 仅链接可见" if type(v) is int and v==3 else "未确认公开性")
+        self.window,box=detail_window(app.root,"工坊作品：原文与中文辅助",width=860,height=560)
+        label(box,f"Steam 创意工坊  /  {self.item_id}",color=ACCENT,size=10,bold=True).pack(anchor="w")
+        hint(box,"左侧是 Steam 原始内容。右侧会说明中文来自哪里；来源缺失时不会把原文冒充译文。",pady=(3,5))
+        panels=tk.Frame(box,bg=PANEL);panels.pack(fill="both",expand=True)
+        panels.columnconfigure(0,weight=1,uniform="detail");panels.columnconfigure(1,weight=1,uniform="detail");panels.rowconfigure(0,weight=1)
+        self.original=ReadPanel(panels,"原文 · Steam")
+        self.support=ReadPanel(panels,"中文辅助")
+        self.original.frame.grid(row=0,column=0,sticky="nsew",padx=(0,5))
+        self.support.frame.grid(row=0,column=1,sticky="nsew",padx=(5,0))
+        display_title=self.title or "（Steam 未返回原标题）"
+        self.original.set(f"可见性：{self.visibility_label}\n\n标题\n{display_title}\n\n说明\n{self.description or '（Steam 未返回说明）'}\n\n实际标签\n"+("、".join(tags) or "（Steam 未返回标签）"))
+        zh_title=str(rec.get("steam_title_zh") or "");zh_desc=str(rec.get("steam_description_zh") or "")
+        self.steam_text=(("Steam 中文字段（不代表作者亲译）\n"+zh_title+("\n\n" if zh_title and zh_desc else "")+zh_desc)
+                        if zh_title or zh_desc else "Steam 没有返回可独立显示的中文字段。")
+        self.glossary=translation.annotate_terms("\n".join([self.title,self.description,*tags]))
+        local="\n".join(f"{key}  ·  {value}" for key,value in self.glossary)
+        self.baseline=self.steam_text+"\n\n本机术语提示（不是全文翻译）\n"+(local or "未匹配已知游戏术语，原文保持不变。")
+        self.support.set(self.baseline)
+        self.preview=tk.StringVar(app.root,value="仅本地显示，未调用第三方翻译。" if self.can_translate else "该条未明确公开列出，仅提供本机术语提示；不会发给翻译服务。")
+        label(box,textvariable=self.preview,color=DIM,size=9,wraplength=705).pack(anchor="w",pady=(6,2))
+        r=row(box)
+        self.translate_btn=button(r,"用 DeepL 翻译此条…",self.online)
+        if not self.can_translate:self.translate_btn.configure(state="disabled")
+        button(r,"查看本机术语",lambda:self.support.set(self.baseline))
+        button(r,"Steam 中文页 ↗",lambda:self.app.open_link(workshop.chinese_item_url(self.item_id)))
+        button(r,"关闭",self.window.destroy,side="right")
+
+    def online(self):
+        if not self.can_translate:
+            self.preview.set("可见性未确认为公开列出，第三方翻译已关闭。");return
+        try:
+            title,desc=translation.public_item_texts(self.record)
+            host=translation.provider_host()
+        except translation.TranslationError as exc:
+            self.preview.set(str(exc));return
+        if not (title or desc):
+            self.preview.set("没有可发送的公开标题或说明。");return
+        ask=(f"服务：DeepL（{host}）\n发送内容：左侧显示的本条公开 Steam 标题和说明，共 {len(title)+len(desc)} 个字符。\n\n"
+             "不会发送本地文件名、游戏路径、收藏或其他条目。服务可能使用你的配额或产生费用。仅这一次，继续发送并翻译？")
+        if not messagebox.askyesno("确认把这条公开文本发给 DeepL",ask,parent=self.window,default="no"):return
+        def done(out):
+            if not self.window.winfo_exists():return
+            zh=str(out.get("title_zh") or "");body=str(out.get("description_zh") or "")
+            self.support.set("DeepL 机器译文（仅供参考）\n"+(zh or "（无标题译文）")+"\n\n"+(body or "（无说明译文）")
+                             +"\n\n原文仍在左侧；本次译文不写入磁盘。")
+            self.preview.set("本次第三方机器翻译完成；左侧 Steam 原文未改动。")
+        def ended(status,error):
+            if not self.window.winfo_exists():return
+            self.translate_btn.configure(state="normal")
+            if status!="已完成":self.preview.set("未获得译文："+str(error or "任务已取消"))
+        # A background lane must own plain data, never the detail window or its Tcl variables.
+        record=dict(self.record)
+        idx=self.app.submit("翻译所选公开工坊文本","translation:"+self.item_id,
+                            lambda:translation.translate_public_item(record,consent=True,expected_host=host),done,on_end=ended)
+        if idx is not None:
+            self.translate_btn.configure(state="disabled");self.preview.set("已确认发送，正在等候 DeepL。")

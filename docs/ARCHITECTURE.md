@@ -1,34 +1,37 @@
-# 架构、来源与数据流
+# 架构、接口与数据流
 
-功能边界来自公开需求，所有界面与服务在新的源码树内实现。没有从其他同名工具提取、翻译或改名旧模块，也没有分析既有程序的二进制。此说明描述本仓库行为，不对无关程序作授权或安全判断。
+这是从需求出发独立实现的源码树。没有提取、翻译或改名其他工具的代码、资产或二进制。运行时只用 Python 标准库及 Tcl/Tk；Windows 打包和原始许可说明见 [WINDOWS-BUILD.md](WINDOWS-BUILD.md)。
 
-## 模块
+## 模块边界
 
-- `akuma_max/__main__.py`：源码/便携版共用入口、版本和无网络的真实窗口自检。
-- `notice.py`：从统一作者信息展示署名与使用须知。只记录提示内容版本，普通更新不重复提示；可从侧栏重开。
-- `ui.py`、`widgets.py`：中文桌面外壳、导航、原生表格、主题和图片预览。
-- `online_ui.py`、`local_ui.py`：把点按行为转换为明确的查询/修改、显示结果或确认目标；后台线程不接触 Tk 控件。
-- `jobs.py`：单一后台队列。等候、执行、成功、失败和取消分别显示；同一任务不重复入队。仅保留本次会话的有限历史。
-- `state.py`：便携偏好，UTF-8 JSON 临时写入/替换；读取和启动不创建配置目录。
-- `servers.py`、`workshop.py`：独立网络适配层。没有后台轮询或自动对目录中的每台主机测量。
-- `mods.py`、`assets.py`：本机严格限定的读取、检查、计划、备份、提交与还原。读取 VPK 的必要目录和指定材质，不向文件系统批量解包；不修改可执行文件。
-- `tests/`：离线协议、格式、只读约束、错误处理、文件写入/还原，以及真实 Tk 界面的交互测试，使用原创的合成数据。
-- `tools/build_windows.py`：参见[Windows 构建说明](WINDOWS-BUILD.md)。源码模式除 Python 及其标准库/Tk 组件外不依赖 PyPI 运行时包。
+| 模块 | 职责 |
+| --- | --- |
+| `__main__.py`、`ui.py`、`widgets.py`、`notice.py` | 源码和 EXE 共用入口、八页工作区、原生表格、只读详情框、统一署名和可重新打开的提示。Smoke 构造真实控件并阻止网络/外部浏览器调用。 |
+| `online_ui.py`、`local_ui.py`、`updates_ui.py` | 将人明确点按的操作转换成后台工作。在主线程更新显示；保留原字段，查询不冒充下载，元数据不冒充现场实测。 |
+| `jobs.py`、`state.py` | 单后台队列及会话历史；配置原子替换。配置、须知和壁纸仅使用可识别的本机路径，不经符号链接或目录联接。须知的修订标记独立于设置；跳过无法读取的设置，不回写默认值。 |
+| `servers.py` | 手动载入社区快照、同 IP 的 Valve 条目、L4D2 单服直接信息与本机往返时间；不向目录结果逐台发包。 |
+| `workshop.py`、`translation.py` | Valve 官方标签/排序、物品/合集、原始与 Steam 简中字段；离线词表与可选 DeepL 请求。适配层保留来源 ID、游戏和可见性，不接收本地模组翻译。 |
+| `mods.py`、`classification.py`、`assets.py` | 只读盘点、基于包内路径的细分标签，以及可验证的本地 VPK/章节材质编辑、备份与恢复。限制路径、大小和读取工作量，不向磁盘批量解包，不执行模组脚本，不修改游戏可执行文件。 |
+| `updates.py`、`resources.py` | 固定本项目官方 GitHub 发行、连接检测与有可信摘要的手动下载；后者是日期固定的离线上游资源名录，不附带或自动获取任何上游软件。 |
+| `tests/` | 合成的协议、格式及文件系统夹具，真实 Tk 控件接模拟服务；包括确认、取消、可见性、错误状态、备份与恢复。 |
 
-## 什么时候会访问网络
+## 什么会离开本机？
 
-1. **载入社区房间**：只从 [srcdslist API](https://srcdslist.com/api) 读取所选 L4D2 模式的受限数量快照，来源会看到连接本身的 IP 和请求模式。目录由社区独立经营；不请求地图缩略图、玩家资料或账户信息。服务有请求限制，可能暂时不可用。
-2. **实测服务器**：用户逐台发起 Source 服务器信息查询；只读取名称、地图和统计等必要信息。拒绝非目标游戏或无法解析的回复，设置长度/时间上限。显示本次往返时间。控制台端口、查询端口和游戏端口不会当成同一概念。
-3. **同一公网地址的端口**：[Valve ISteamApps / GetServersAtAddress](https://partner.steamgames.com/doc/webapi/ISteamApps#GetServersAtAddress) 只接收输入的单个公网 IPv4；过滤游戏 ID 550。官方文档中的全局 [GetServerList](https://partner.steamgames.com/doc/webapi/ISteamApps#GetServerList) 要求出版商密钥和安全服务端，桌面程序不调用它。
-4. **工坊公开元数据**：[GetPublishedFileDetails 与 GetCollectionDetails](https://partner.steamgames.com/doc/webapi/ISteamRemoteStorage#GetPublishedFileDetails) 按官方数字 ID 获取本游戏物品，合集只展开直接成员并过滤不可用内容；大型合集有读取上限。可选 [QueryFiles](https://partner.steamgames.com/doc/webapi/IPublishedFileService#QueryFiles) 仅用本机当前进程中的个人 Web API 用户密钥请求首批结果。默认选择[Steam 官方网页](https://steamcommunity.com/app/550/workshop/)搜索可免密钥。适用 [Steam Web API 条款](https://steamcommunity.com/dev/apiterms)；不要共享密钥。
-5. **外部打开**：明确点击时将受限的 Steam 官方链接交给浏览器或 Steam。打开详情不是订阅成功；打开连接页也不是已成功加入游戏。
+启动或切页不会查询任何服务、发送遥测、自动扫描游戏或预加载在线图片。这不代表 Steam、操作系统或浏览器也没有自己的网络活动。打开外部链接时，目的站会看到浏览器自己提供的正常访问信息。
 
-## 本机文件与隐私
+1. **服务器**：「载入房间」访问 [srcdslist 社区 API](https://srcdslist.com/api) 的指定 L4D2 模式，只读有限条目，不取玩家资料或缩略图；它不是 Valve 官方目录。手动单服查询目标是所选服务器的查询端口；选用「同 IP」只向 [Valve GetServersAtAddress](https://partner.steamgames.com/doc/webapi/ISteamApps#GetServersAtAddress) 提交指定的公网 IPv4。要求出版商密钥和安全服务端的 [GetServerList](https://partner.steamgames.com/doc/webapi/ISteamApps#GetServerList) 不在桌面端调用。
+2. **创意工坊**：无密钥 [GetPublishedFileDetails / GetCollectionDetails](https://partner.steamgames.com/doc/webapi/ISteamRemoteStorage#GetPublishedFileDetails) 读取物品元数据和合集的直接成员，不递归下载。可选 [QueryFiles](https://partner.steamgames.com/doc/webapi/IPublishedFileService#QueryFiles) 使用进程内的 Steam Web API 用户密钥，按标签、关键词与排序获取首批结果，并按物品 ID 配对简中字段。仅当 Steam 回包的语言标记明确为简中（6）且文字有别于原字段时，才另列对应内容。标签值依据[本游戏官方工坊](https://steamcommunity.com/workshop/browse/?appid=550)，不是把本地分类当成查询词。Steam 返回的物品标签按来源保留，不保证穷尽全部官方类别。适用 [Steam Web API 条款](https://steamcommunity.com/dev/apiterms)。打开 Steam 物品页不会自动订阅。
+3. **翻译**：本机术语提示是静态词表，不是机器翻译。线上操作要求字段来自 app 550 且 Steam 明确给出公开可见性；未知、仅凭链接可见、其他游戏及不存在真实来源文字的记录不提交。每次显示接收方、字段和字符数；确认后仅提交这条原始标题/说明至 [DeepL 官方翻译端点](https://developers.deepl.com/api-reference/translate/request-translation)，不提交 ID、个人路径、本地文件名、配置或游戏文件。同一记录的原文始终保留；输出及密钥均不写盘。按[官方鉴权说明](https://developers.deepl.com/docs/getting-started/auth)，Free/Pro 使用自己的进程环境密钥和官方 HTTPS 接口；不向镜像/重定向发送凭据，不因超时自动重复可能计费的请求。
+4. **软件更新**：只查询 [本项目最新稳定 Release](https://docs.github.com/en/rest/releases/releases#get-the-latest-release)，忽略草稿和预发布，不需要个人账户或令牌。诊断只检查本项目发布页、官方 API 和实际存在的对应 Windows 便携包；没有可测试的包不等于下载节点故障。下载只能选择固定仓库、对应版本/架构的已发布 ZIP；允许的两条传输路径均为 [GitHub Release Assets](https://docs.github.com/en/rest/releases/assets#get-a-release-asset) 的官方地址及其受限官方内容节点，不接入第三方代理。获取 GitHub 的 sha256 摘要或同一发行的 `SHA256SUMS.txt` 精确条目；下载时检查大小及 SHA-256，失败/取消只清理临时文件，目标同名则不覆盖。校验值来自与发行文件相同的 GitHub 信任来源，不是独立作者签名；不验证 GitHub 外获取的文件。下载不升级当前进程、不解压、不自动运行。README/须知的直达链接交给浏览器时，本应用无法代浏览器进行校验。
+5. **第三方实用资源**：所列资料均为静态；来源、近期实质维护记录、核查日期、适用对象和各自许可见[首页](../README.md)。选择某一条只在本机读说明；手动点「原项目/发布/证据」才将对应的准确 HTTPS 地址交予浏览器。不会拉取 CFG、镜像、二进制、脚本或遥测，不会把第三方自动纳入 MIT。
 
-本工具没有开发者遥测、云账户或中央数据库。界面显示的工坊/服务器结果和操作历史仅在内存中留于当前会话。首次须知的版本单独保存在 `user-data/notice-version.txt`，不会重写、清理或恢复设置；你选择保存的游戏目录、筛选条件、收藏和壁纸路径写入 `user-data/settings.json`。选中的壁纸、模组和章节预览仅供本机显示，不上传。使用者的文件和备份存储于其自行选择的设备位置/所在地，维护者不接收它们；Steam、浏览器及可选社区目录可能按其各自策略处理请求或留存网络日志。
+## 本地储存和操作模型
 
-备份目录按模组开关和章节图片分开。备份里的清单可能带有个人文件路径；其他使用者不应获得这些备份。应用内还原必须由用户选清单并确认；目标/内容与预期不一致时拒绝操作。不要删除自己仍需恢复的备份。
+- 用户主动保存的游戏路径、筛选条件、收藏和壁纸绝对路径在 `user-data/settings.json`；`notice-version.txt` 只存须知内容修订号。未识别的有效配置键在普通保存时保留；损坏/过大时使用临时默认值而不覆盖原文件。不要将配置、日志、备份或个人路径发布到 GitHub。
+- 服务器/工坊结果、中文辅助、连通性记录与任务队列只在当前进程内存中存在。工坊、翻译和 GitHub 均有有界请求、数据大小及超时。调用方不会把账户凭据或原文打印到日志。
+- 本地筛选不重新读盘。分类基于 VPK 可验证的目录索引或不跟随链接的松散目录内的文件路径；每类保存一个相对路径例证。一个包可以属于多类，未知/预算耗尽/内容不可读与成功识别分别标明。标签不是对功能、完整性、游戏兼容性或游戏内效果的承诺。
+- 修改/恢复模组或图片前应退出游戏，确认目标与备份清单；默认值等同只读发现。写入前检查目标与旧状态，用独立备份与写入锁降低冲突风险。不覆盖原版游戏归档；发现内容后来变化时拒绝恢复。备份清单可能含个人本机路径，且是撤销所必需的，不应上传或丢弃。
 
-## 验证层次
+## 验证范围
 
-离线测试使用合成协议包、HTTP 记录、VPK/VMT/VTF/PNG、模拟游戏目录和可重复的 Tk 操作；从源码/独立 EXE 运行的 smoke 检查确认页面构造且启动不联网。编译包审计与原始第三方许可另见构建说明。公开只读 API 的实连检查和在真实游戏内验证是不同层次；不使用用户的真实 Steam 账户、现有游戏目录或账号密钥来冒充端到端游戏验证。
+离线单元/交互测试使用合成 Source 信息包、Steam/GitHub/DeepL 响应、VPK/VMT/VTF/PNG 和临时游戏目录；使用启动脚本和便携版分别构造真实八个页面，自检报告包含版本、页面和网络调用计数。未使用真实用户游戏数据、收费翻译密钥或账号证明端到端运行；公开服务、网络、Steam 工坊作者的本地化及不同模组加载顺序都不由本项目保证。

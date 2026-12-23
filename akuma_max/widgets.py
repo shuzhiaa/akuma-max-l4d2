@@ -131,3 +131,48 @@ class Table:
     def selected(self):
         sel = self.tree.selection()
         return self.lookup.get(sel[0]) if sel else None
+
+
+class ReadPanel:
+    """A selectable, keyboard-scrollable dark text region for original, evidence or translated copy."""
+    def __init__(self, parent, title, *, height=8):
+        self.frame = tk.Frame(parent, bg=PANEL)
+        label(self.frame, title, color=ACCENT, bold=True).pack(anchor="w", pady=(1,4))
+        container = tk.Frame(self.frame, bg=FIELD, highlightbackground=LINE, highlightthickness=1)
+        container.pack(fill="both",expand=True)
+        self.text = tk.Text(container, bg=FIELD, fg=TEXT, font=(FONT,10), padx=9, pady=7,
+                             wrap="word", bd=0, height=height, width=24, spacing2=1, spacing3=3,
+                             highlightthickness=1, highlightbackground=FIELD, highlightcolor=ACCENT,
+                             selectbackground="#425e51", selectforeground=TEXT, takefocus=True, cursor="arrow")
+        sb = ttk.Scrollbar(container, orient="vertical", command=self.text.yview)
+        self.text.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y");self.text.pack(side="left",fill="both",expand=True)
+        self.text.bind("<Tab>", self._next)
+        self.set("")
+
+    def _next(self, _):
+        self.text.tk_focusNext().focus_set()
+        return "break"
+
+    def set(self, content):
+        self.text.configure(state="normal")
+        self.text.delete("1.0","end")
+        self.text.insert("1.0", str(content))
+        self.text.configure(state="disabled")
+        self.text.yview_moveto(0)
+
+
+def detail_window(root, title, *, width=760, height=520):
+    win=tk.Toplevel(root)
+    win.title(title); win.transient(root); win.configure(bg=PANEL)
+    sw,sh=win.winfo_screenwidth(),win.winfo_screenheight()
+    w,h=min(width,max(440,sw-40)),min(height,max(365,sh-95))
+    root.update_idletasks()
+    x=max(0,min(sw-w,root.winfo_rootx()+(root.winfo_width()-w)//2))
+    y=max(0,min(sh-h-44,root.winfo_rooty()+(root.winfo_height()-h)//2))
+    win.geometry(f"{w}x{h}+{x}+{y}")
+    win.minsize(min(w,500),min(h,360))
+    win.bind("<Escape>",lambda _: win.destroy())
+    box=tk.Frame(win,bg=PANEL,padx=14,pady=12)
+    box.pack(fill="both",expand=True)
+    return win,box

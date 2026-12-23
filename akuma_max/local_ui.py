@@ -3,11 +3,11 @@ from __future__ import annotations
 
 import tkinter as tk
 from pathlib import Path
-from tkinter import filedialog, messagebox
+from tkinter import filedialog, messagebox, ttk
 
-from . import assets, mods
+from . import assets, mods, translation
 from .ui import Page
-from .widgets import ACCENT, DIM, MUTED, PANEL, Table, button, hint, label, row
+from .widgets import ACCENT, DIM, MUTED, PANEL, ReadPanel, Table, button, detail_window, field, hint, label, row
 
 
 class LocalPage(Page):
@@ -57,13 +57,29 @@ class ModsPage(LocalPage):
         r = row(self.frame, pady=(6,2))
         button(r, "只读扫描", self.scan, primary=True)
         button(r, "还原模组设置", lambda: self.restore("mods", mods.restore_mod_backup))
-        hint(self.frame, "扫描不会修改游戏。图片/脚本等松散附加包目录只读；仅可修改有唯一有效开关且设置文件可写的 VPK。")
-        self.table = Table(self.frame, [("name","附加包",154),("kind_label","类型",94),("origin","来源",70),("state","启用记录",80),("path","完整路径",220)],
+        hint(self.frame, "按包内的路径或资源类型识别，可同时归入多类；无依据标为「未识别」，不会照工坊标题猜测。",pady=(2,4))
+        self.records=[]
+        self.category=tk.StringVar(app.root,value="全部类别")
+        self.find=tk.StringVar(app.root)
+        self.mixed=tk.BooleanVar(app.root,value=False)
+        self.total=tk.StringVar(app.root,value="等待扫描")
+        bar=row(self.frame,pady=(2,2))
+        label(bar,"本地分类").pack(side="left",padx=(0,5))
+        self.categories=ttk.Combobox(bar,values=["全部类别"],textvariable=self.category,state="readonly",width=18)
+        self.categories.pack(side="left",padx=(0,7))
+        label(bar,"查找").pack(side="left",padx=(0,6))
+        field(bar,self.find,expand=True)
+        ttk.Checkbutton(bar,text="仅多类",variable=self.mixed,command=self.filter).pack(side="left")
+        label(self.frame,textvariable=self.total,color=DIM,size=9).pack(anchor="w",pady=(3,0))
+        self.table = Table(self.frame, [("name","附加包",160),("class_display","本机识别的资源",170),("kind_label","类型",80),("origin","来源",65),("state","启用记录",75)],
                            "还没有扫描结果。选择游戏目录，点击「只读扫描」。")
         r = row(self.frame)
         self.enable_button = button(r, "启用所选", lambda: self.toggle(True))
         self.disable_button = button(r, "停用所选", lambda: self.toggle(False))
-        button(r, "查看路径", self.detail)
+        button(r, "分类依据与原路径", self.detail)
+        self.table.tree.bind("<Double-1>",lambda _:self.detail())
+        self.category.trace_add("write",lambda *_:self.filter())
+        self.find.trace_add("write",lambda *_:self.filter())
         self.table.tree.bind("<<TreeviewSelect>>", lambda _: self.set_actions())
         self.set_actions()
 
@@ -74,7 +90,23 @@ class ModsPage(LocalPage):
         self.disable_button.configure(state="normal" if ok and selected.get("enabled") is True else "disabled")
 
     def reset(self):
-        self.table.fill([])
+        self.records=[]
+        self.categories.configure(values=["全部类别"])
+        self.category.set("全部类别");self.find.set("");self.mixed.set(False)
+        self.table.fill([]);self.total.set("等待扫描");self.set_actions()
+
+    def filter(self):
+        selected=self.category.get()
+        search=self.find.get().strip().casefold()
+        shown=[]
+        for rec in self.records:
+            classes=rec["categories"]
+            if selected!="全部类别" and selected not in classes:continue
+            if self.mixed.get() and len(classes)<2:continue
+            if search and search not in " ".join([str(rec["name"]),str(rec.get("author","")),*classes]).casefold():continue
+            shown.append(rec)
+        self.table.fill(shown,"没有符合条件的附加包。请调整类别或关键词。" if self.records else "还没有可显示的附加包；选择游戏目录后，点击「只读扫描」。")
+        self.total.set(f"共 {len(self.records)} 个  ·  当前显示 {len(shown)} 个     筛选仅在内存进行，不会重新扫描或联网。")
         self.set_actions()
 
     def scan(self):
@@ -86,17 +118,40 @@ class ModsPage(LocalPage):
                 return
             rows = [{**v, "kind_label":{"vpk":"VPK","folder":"文件夹 · 只读"}.get(v.get("kind"),"只读"), "origin":{"local":"本地","workshop":"工坊"}.get(v.get("source"), "未知"),
                      "state":{True:"已启用", False:"已停用", None:"未知"}.get(v.get("enabled"),"未知")} for v in values]
-            self.table.fill(rows, "没有在该游戏的附加包目录中找到可列出的附加包。")
-            self.set_actions()
-            self.app.set_status(f"只读扫描完成：{len(values)} 个本地附加包。")
+            all_labels=set()
+            for rec in rows:
+                raw=rec.get("categories")
+                values_seen=list(dict.fromkeys(v for v in raw if isinstance(v,str) and v)) if isinstance(raw,(tuple,list)) else []
+                rec["categories"]=values_seen or ["未识别"]
+                rec["class_display"]="、".join(rec["categories"])
+                all_labels.update(rec["categories"])
+            self.records=rows
+            labels=["全部类别",*sorted(all_labels)]
+            self.categories.configure(values=labels)
+            if self.category.get() not in labels:self.category.set("全部类别")
+            self.filter()
+            self.app.set_status(f"只读扫描完成：{len(rows)} 个本地附加包，分类看包内证据。")
         self.app.submit("扫描本地模组", "modscan:"+game, lambda: mods.list_mods(game), done)
 
     def detail(self):
         r = self.table.selected()
-        if r:
-            messagebox.showinfo(r["name"], f'{r["origin"]}  ·  {r["state"]}\n\n{r["path"]}', parent=self.app.root)
-        else:
-            self.app.set_status("先选择一个模组。")
+        if not r:
+            self.app.set_status("先选择一个模组。");return None
+        win,box=detail_window(self.app.root,"本地附加包 · 分类依据",width=700,height=500)
+        label(box,r["name"],color=ACCENT,size=12,bold=True,wraplength=620).pack(anchor="w")
+        panel=ReadPanel(box,"本机文件 · 不联网");panel.frame.pack(fill="both",expand=True,pady=(5,0))
+        evidence=r.get("category_evidence") or {}
+        lines=[]
+        for key in r["categories"]:
+            hit=evidence.get(key) if isinstance(evidence,dict) else None
+            lines.append(key+("  ←  "+str(hit) if hit else "  ·  暂无可核实例证"))
+        pairs=translation.annotate_terms(" ".join([str(r["name"]),*r["categories"]]))
+        terms="\n".join(f"{k}  ·  {v}" for k,v in pairs)
+        panel.set(f"{r['origin']} · {r['kind_label']} · {r['state']}\n作者：{r.get('author') or '未提供'}\n\n分类与包内证据\n"
+                  +"\n".join(lines)+"\n\n扫描说明\n"+str(r.get("classification_note") or "按已读取的目录索引和文件类型判断；类别表示包含的资源，不保证模组用途。")
+                  +"\n\n原始本地路径\n"+str(r["path"])+"\n\n本机术语提示（不是文件名翻译，不上传）\n"+(terms or "未匹配已知术语。"))
+        button(row(box,pady=(5,0)),"关闭",win.destroy,side="right")
+        return panel
 
     def toggle(self, enabled):
         item, game = self.table.selected(), self.game()

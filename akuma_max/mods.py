@@ -7,6 +7,7 @@ Only an already present, uniquely matched boolean in addonlist.txt may be edited
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import hashlib
 import json
 import os
@@ -16,9 +17,12 @@ import struct
 import tempfile
 import uuid
 import zlib
+from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
+
+from . import classification as classify
 
 _LIST_LIMIT = 2 * 1024 * 1024
 _TREE_LIMIT = 32 * 1024 * 1024
@@ -33,6 +37,47 @@ def _reserved_segment(segment):
     return Path(segment).is_reserved()  # Python 3.11 / 3.12
 
 
+# A drive letter can be an SMB mapping. Query only its root before the first
+# filesystem probe. Reuse a drive result within this single read-only refresh,
+# never across requests, threads or write operations.
+_REFRESH_VOLUMES = contextvars.ContextVar("akuma_mod_refresh_volumes", default=None)
+
+
+def _drive_type(anchor):
+    import ctypes
+    return ctypes.windll.kernel32.GetDriveTypeW(anchor)
+
+
+@contextlib.contextmanager
+def _volume_scope():
+    token = _REFRESH_VOLUMES.set({})
+    try:
+        yield
+    finally:
+        _REFRESH_VOLUMES.reset(token)
+
+
+def _local_volume(path):
+    if os.name != "nt":
+        return True
+    root = path.anchor.upper()
+    seen = _REFRESH_VOLUMES.get()
+    if seen is not None and root in seen:
+        return seen[root]
+    allowed = _drive_type(root) in (2, 3, 6)  # removable, fixed, RAM; fail closed
+    if seen is not None:
+        seen[root] = allowed
+    return allowed
+
+
+def _literal_stat(path):
+    details = path.lstat()
+    if (stat.S_ISLNK(details.st_mode) or
+            getattr(details, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+        raise ValueError(f"不跟随快捷链接或目录联接：{path.name}")
+    return details
+
+
 def _checked(value, missing=False) -> Path:
     """Resolve only literal absolute local paths, refusing links and NT junctions."""
     if not isinstance(value, (str, os.PathLike)) or not os.fspath(value):
@@ -40,20 +85,19 @@ def _checked(value, missing=False) -> Path:
     path = Path(value)
     if not path.is_absolute() or ".." in path.parts or str(path).startswith(("\\\\", "//")):
         raise ValueError("不支持相对路径、跨目录路径或网络位置。")
+    if not _local_volume(path):
+        raise ValueError("只支持本机磁盘，不读取映射网络驱动器或未知卷。")
     parts = path.parts[1:]
     if any(":" in s or "\0" in s or (os.name == "nt" and
            (s.endswith((" ", ".")) or _reserved_segment(s))) for s in parts):
         raise ValueError("路径包含不安全的文件名。")
     for item in (*reversed(path.parents), path):
         try:
-            info = item.lstat()
+            info = _literal_stat(item)
         except FileNotFoundError:
             if missing:
                 continue
             raise
-        if (stat.S_ISLNK(info.st_mode) or
-                getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
-            raise ValueError(f"不跟随快捷链接或目录联接：{item.name}")
         if item != path and not stat.S_ISDIR(info.st_mode):
             raise ValueError("父路径不是目录。")
     return path
@@ -61,14 +105,14 @@ def _checked(value, missing=False) -> Path:
 
 def _dir(value) -> Path:
     p = _checked(value)
-    if not p.is_dir():
+    if not stat.S_ISDIR(_literal_stat(p).st_mode):
         raise ValueError("所选路径不是目录。")
     return p
 
 
 def _file(value) -> Path:
     p = _checked(value)
-    if not stat.S_ISREG(p.stat().st_mode):
+    if not stat.S_ISREG(_literal_stat(p).st_mode):
         raise ValueError("只允许普通文件。")
     return p
 
@@ -195,7 +239,7 @@ class _Part:
     size: int
 
 
-def _entries(path, wanted: Callable[[bytes, bytes, bytes], bool], limit=_TREE_LIMIT):
+def _entries(path, wanted: Callable[[bytes, bytes, bytes], bool], limit=_TREE_LIMIT, *, observer=None):
     """Read the public v1/v2 directory; retain only requested metadata. Never extract."""
     path = _file(path)
     with _open(path) as f:
@@ -216,6 +260,8 @@ def _entries(path, wanted: Callable[[bytes, bytes, bytes], bool], limit=_TREE_LI
             end = 28 + count + sections[0]
         else:
             end = size
+        if observer is not None:
+            observer.reserve(count)
         block = f.read(count)
         if len(block) != count:
             raise ValueError("VPK 目录不完整。")
@@ -241,6 +287,9 @@ def _entries(path, wanted: Callable[[bytes, bytes, bytes], bool], limit=_TREE_LI
                 pos += _ENTRY.size
                 if marker != 0xffff or pos + pre > count:
                     raise ValueError("VPK 目录项已损坏。")
+                if observer is not None and not observer.visit(
+                        ext, folder, name, arc, off, length, pre, start, end):
+                    observer = None
                 if wanted(ext, folder, name):
                     parts = ([] if folder == b" " else folder.lower().split(b"/"))
                     parts = parts + [name.lower() + b"." + ext.lower()]
@@ -440,13 +489,163 @@ def _addonlist_lock(game):
         close(handle)
 
 
+
+# Listing is read-only. Budgets are per refresh, not stored on disk or in Steam.
+# Directory tables (which may have modest inline preload bytes) are read once;
+# payloads are never opened for classification, including in numbered volumes.
+_INDEX_SCAN_LIMIT = 4 * 1024 * 1024
+_INDEX_REFRESH_LIMIT = 96 * 1024 * 1024
+_PATHS_PER_VPK = 12000
+_PATHS_PER_FOLDER = 3072
+_PATHS_PER_REFRESH = 250000
+_LOOSE_PER_REFRESH = 30000
+_MAX_DEPTH = 12
+_MAX_PART_STATS = 32
+_PARTIAL = "已达到扫描上限，只列出已查到的资源"
+_UNSAFE = "已忽略不安全或无法解码的资源路径"
+_BAD_RANGE = "已忽略越界、缺少分包或无法验证的资源"
+_BAD_INDEX = "VPK 索引无效、过大或不可读，未分类"
+
+
+class _RefreshBudget:
+    def __init__(self):
+        self.index_bytes = _INDEX_REFRESH_LIMIT
+        self.paths = _PATHS_PER_REFRESH
+        self.loose = _LOOSE_PER_REFRESH
+
+
+class _IndexBudgetReached(ValueError):
+    pass
+
+
+class _IndexScan:
+    def __init__(self, path, budget, evidence):
+        self.path = path
+        self.budget = budget
+        self.evidence = evidence
+        self.left = _PATHS_PER_VPK
+        self.ends = {}
+
+    def reserve(self, n):
+        if n > self.budget.index_bytes:
+            raise _IndexBudgetReached()
+        self.budget.index_bytes -= n
+
+    def _span_ok(self, arc, off, length, start, end):
+        if not length:
+            return True  # all file bytes are in the structurally checked preload
+        if arc == 0x7fff:
+            return off + length <= end - start
+        if not self.path.name.lower().endswith("_dir.vpk") or arc > 999:
+            return False
+        if arc not in self.ends:
+            if len(self.ends) >= _MAX_PART_STATS:
+                return False
+            # Use only an index-derived three-digit number, never member names.
+            p = self.path.with_name(f"{self.path.name[:-8]}_{arc:03}.vpk")
+            try:
+                self.ends[arc] = _file(p).stat().st_size
+            except (OSError, ValueError):
+                self.ends[arc] = -1
+        return off + length <= self.ends[arc]
+
+    def visit(self, ext, folder, name, arc, off, length, pre, start, end):
+        # Returning False drops the observer but the normal metadata parser
+        # still validates the rest of this bounded tree before any rows escape.
+        if self.left <= 0 or self.budget.paths <= 0:
+            self.evidence.notes.add(_PARTIAL)
+            return False
+        self.left -= 1
+        self.budget.paths -= 1
+        if not (pre or length):
+            return True  # empty placeholders do not establish a resource
+        rel = classify.vpk_name(ext, folder, name)
+        if rel is None:
+            self.evidence.notes.add(_UNSAFE)
+            return True
+        label = classify._category(rel)  # vpk_name already validated the path
+        if label:
+            if self._span_ok(arc, off, length, start, end):
+                self.evidence.add(label, rel)
+            else:
+                self.evidence.notes.add(_BAD_RANGE)
+        return True
+
+
+def _read_local_vpk(path, budget, evidence):
+    scan = _IndexScan(path, budget, evidence)
+    try:
+        hit = _entries(path, lambda e, d, n: e.lower() == b"txt" and d == b" " and
+                       n.lower() == b"addoninfo", _INDEX_SCAN_LIMIT, observer=scan)
+    except _IndexBudgetReached:
+        evidence.notes.add("本次扫描的 VPK 索引总量已达上限，未读取此包")
+    except (OSError, ValueError):
+        # Don't publish evidence tentatively seen before a malformed end marker.
+        evidence.paths.clear()
+        evidence.notes.clear()
+        evidence.notes.add(_BAD_INDEX)
+    else:
+        if "addoninfo.txt" in hit:
+            try:
+                return _metadata(_part_data(hit["addoninfo.txt"], 131072)), True
+            except (OSError, ValueError):
+                pass  # an unreadable optional title is not a bad asset directory
+        return None, True
+    return None, _has_vpk_header(path)
+
+
+def _folder_labels(base, budget, evidence):
+    # Traverse only known game-asset roots of this one loose add-on. Never read a
+    # model, sound, script, etc.; only visit directory entries and regular-file sizes.
+    pending = deque([(base, "", 0)])
+    left = _PATHS_PER_FOLDER
+    while pending:
+        parent, prefix, depth = pending.popleft()
+        try:
+            with os.scandir(_dir(parent)) as entries:
+                for item in entries:
+                    if left <= 0 or budget.loose <= 0 or budget.paths <= 0:
+                        evidence.notes.add(_PARTIAL)
+                        return
+                    left -= 1
+                    budget.loose -= 1
+                    budget.paths -= 1
+                    if not prefix and item.name.lower() not in classify.ROOTS:
+                        continue
+                    rel = prefix + item.name
+                    if not classify.safe_relative(rel):
+                        evidence.notes.add(_UNSAFE)
+                        continue
+                    try:
+                        meta = item.stat(follow_symlinks=False)
+                        if (stat.S_ISLNK(meta.st_mode) or getattr(meta, "st_file_attributes", 0)
+                                & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                            evidence.notes.add("已跳过链接或目录联接")
+                            continue
+                        if stat.S_ISDIR(meta.st_mode):
+                            if depth + 1 >= _MAX_DEPTH:
+                                evidence.notes.add(_PARTIAL)
+                            else:
+                                pending.append((Path(item.path), rel + "/", depth + 1))
+                        elif stat.S_ISREG(meta.st_mode) and meta.st_size:
+                            label = classify._category(rel)
+                            if label:
+                                evidence.add(label, rel)
+                    except (ValueError, OSError):
+                        evidence.notes.add("部分资源目录不可读")
+        except (ValueError, OSError):
+            evidence.notes.add("部分资源目录不可读")
+
+
+
+@_volume_scope()
 def list_mods(game_dir: str) -> list[dict]:
     """A missing or ambiguous saved switch is None, never implicitly enabled."""
     game = _game(game_dir)
-    addons = _checked(game / "addons", missing=True)
-    if not addons.exists():
+    try:
+        addons = _dir(game / "addons")
+    except FileNotFoundError:
         return []
-    _dir(addons)
     try:
         config = _file(game / "addonlist.txt")
         states = _switches(_read(config, _LIST_LIMIT))[3]
@@ -454,6 +653,7 @@ def list_mods(game_dir: str) -> list[dict]:
     except (OSError, ValueError):
         states, writable = {}, False
     result = []
+    budget = _RefreshBudget()
     for parent, source in ((addons, "local"), (addons / "workshop", "workshop")):
         try:
             listing = _dir(parent).iterdir()
@@ -463,23 +663,31 @@ def list_mods(game_dir: str) -> list[dict]:
                 try:
                     path = _checked(path)
                     info = None
-                    is_vpk = path.suffix.lower() == ".vpk" and path.is_file()
+                    evidence = classify.Evidence()
+                    mode = _literal_stat(path).st_mode
+                    is_vpk = path.suffix.lower() == ".vpk" and stat.S_ISREG(mode)
                     recognized = False
                     if is_vpk:
                         partname = re.fullmatch(r"(.+)_[0-9]{3}\.vpk", path.name, re.I)
-                        if partname and (parent / (partname[1] + "_dir.vpk")).is_file():
-                            continue
+                        if partname:
+                            try:
+                                _file(parent / (partname[1] + "_dir.vpk"))
+                            except FileNotFoundError:
+                                pass  # numbered but standalone: validate its own VPK header
+                            else:
+                                continue  # index owns its numbered volumes
+                            # An unsafe/non-regular companion rejects this candidate via
+                            # the per-entry handler rather than probing its link target.
+                        info, recognized = _read_local_vpk(path, budget, evidence)
+                    elif source == "local" and stat.S_ISDIR(mode) and path.name.casefold() != "workshop":
+                        metadata = _file(path / "addoninfo.txt")
                         try:
-                            hit = _entries(path, lambda e, d, n: e.lower() == b"txt" and
-                                           d == b" " and n.lower() == b"addoninfo", 4*1024*1024)
-                            recognized = True
-                            if "addoninfo.txt" in hit:
-                                info = _metadata(_part_data(hit["addoninfo.txt"], 131072))
+                            info = _metadata(_read(metadata, 131072))
                         except (OSError, ValueError):
-                            recognized = _has_vpk_header(path)
-                    elif (source == "local" and path.is_dir() and path.name.casefold() != "workshop"
-                          and (path / "addoninfo.txt").is_file()):
-                        info = _metadata(_read(path / "addoninfo.txt", 131072))
+                            # The folder still has an ordinary add-on manifest; leave its
+                            # title at the filename rather than hiding valid asset paths.
+                            pass
+                        _folder_labels(path, budget, evidence)
                     else:
                         continue
                     key = _key(path.relative_to(addons).as_posix())
@@ -489,7 +697,8 @@ def list_mods(game_dir: str) -> list[dict]:
                                    "author": info.get("addonauthor", ""), "source": source,
                                    "key": key, "enabled": None if t is None else t[0] == "1",
                                    "kind": "vpk" if is_vpk else "folder",
-                                   "actionable": bool(recognized and t is not None and writable)})
+                                   "actionable": bool(recognized and t is not None and writable),
+                                   **evidence.fields()})
                 except (OSError, ValueError):
                     continue
         except (FileNotFoundError, PermissionError):

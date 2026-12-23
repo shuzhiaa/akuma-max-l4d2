@@ -90,9 +90,10 @@ class WorkQueue:
                 result = action()
             except Exception as exc:
                 detail = " ".join(str(exc).split())[:800] or type(exc).__name__
+                state = "已取消" if getattr(exc, "code", None) == "cancelled" else "失败"
                 with self._cv:
-                    job.state, job.detail = "失败", detail
-                self.events.put((job.number, "失败", detail))
+                    job.state, job.detail = state, detail
+                self.events.put((job.number, state, detail))
             else:
                 with self._cv:
                     job.state, job.detail = "已完成", ""

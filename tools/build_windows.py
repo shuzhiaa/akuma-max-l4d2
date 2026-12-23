@@ -43,7 +43,8 @@ SOURCE_ROOT_FILES = ("README.md", "start.cmd", "pyproject.toml", ".gitignore",
 SOURCE_DOCS = ("WINDOWS-BUILD.md", "RUNTIME-NOTICES.md", "ACCEPTANCE.md",
                "ACCEPTANCE-TESTS.md", "ARCHITECTURE.md", "FEATURES.md", "CLEANROOM.md",
                "CLEAN-ROOM.md", "SOURCES.md", "PRIVACY.md", "TESTING.md", "LIMITATIONS.md",
-               "workspace.png", "first-run.png")
+               "workspace.png", "first-run.png", "workshop.png", "updates.png", "resources.png")
+REQUIRED_PAGES = frozenset(("servers", "workshop", "mods", "assets", "resources", "jobs", "updates", "appearance"))
 
 
 def stop(msg: str):
@@ -352,6 +353,17 @@ def notices(bundle: Path, src: Path):
     return {"tcl_patchlevel": interp.eval("info patchlevel"), "tk_abi": str(tkinter.TkVersion)}
 
 
+def first_party_modules(src: Path) -> set[str]:
+    # src is our reviewed, link-free snapshot, never a user profile or third-party plugin tree.
+    names = set()
+    for f in (src / "akuma_max").rglob("*.py"):
+        parts = list(f.relative_to(src).with_suffix("").parts)
+        if parts[-1] == "__init__":
+            parts.pop()
+        names.add(".".join(parts))
+    return names
+
+
 def audit_frozen_modules(executable: Path, src: Path) -> list[str]:
     """Only read this newly built archive. Confirm its app modules and non-private code paths."""
     from types import CodeType
@@ -362,12 +374,7 @@ def audit_frozen_modules(executable: Path, src: Path) -> list[str]:
         stop("Unexpected frozen Python archive layout.")
     inner = outer.open_embedded_archive(slots[0])
     found = sorted(name for name in inner.toc if name == "akuma_max" or name.startswith("akuma_max."))
-    want = set()
-    for f in (src / "akuma_max").rglob("*.py"):
-        parts = list(f.relative_to(src).with_suffix("").parts)
-        if parts[-1] == "__init__":
-            parts.pop()
-        want.add(".".join(parts))
+    want = first_party_modules(src)
     if set(found) != want:
         stop(f"Missing or unexpected frozen app modules: {sorted(set(found) ^ want)}")
     def inspect_code(co: CodeType):
@@ -429,6 +436,8 @@ def freeze(stage: Path, src: Path, envdir: Path, versions, hashes):
     cmd = [exe, "-s", "-B", "-m", "PyInstaller", "--onedir", "--windowed", "--noupx",
            "--icon", "NONE", "--log-level", "WARN", "--name", APP, "--paths", src,
            "--distpath", stage / "out", "--workpath", stage / "work", "--specpath", stage]
+    for name in sorted(first_party_modules(src)):
+        cmd += ["--hidden-import", name]
     for name in SKIP:
         cmd += ["--exclude-module", name]
     run(cmd + [launch], stage, env, 360)
@@ -483,8 +492,12 @@ def smoke(bundle: Path, stage: Path, envdir: Path):
     if not report.is_file():
         stop("The frozen entry point did not write its offscreen smoke report.")
     info = json.loads(report.read_text(encoding="utf-8-sig"))
-    if not (info.get("ok") is True and info.get("network_requests") == 0 and info.get("pages")):
-        stop("Frozen smoke did not confirm successful pages/zero startup network requests.")
+    pages = info.get("pages")
+    version = json.loads((bundle / TAG).read_text(encoding="utf-8"))["version"]
+    if not (info.get("ok") is True and info.get("network_requests") == 0 and info.get("version") == version
+            and isinstance(pages, list) and all(isinstance(x, str) for x in pages)
+            and len(pages) == len(set(pages)) and REQUIRED_PAGES <= set(pages)):
+        stop("Frozen smoke did not confirm the release, required pages, and zero startup network requests.")
     return info
 
 
@@ -554,10 +567,9 @@ def main():
             archive(pack, APP, release / win_zip)
             if args.verify_rebuild and digest(stage / "second.zip") != digest(release / win_zip):
                 stop("Windows ZIP hashes differ between independent builds.")
-            executable = pack / (APP + ".exe")
-            write_text(release / "SHA256SUMS.txt", sumtext({
-                APP + "/" + APP + ".exe": digest(executable),
-                win_zip: digest(release / win_zip), src_zip: digest(release / src_zip)}))
+            # This is the public release manifest consumed by the updater. Only the portable
+            # ZIP is attached to Releases; the private source ZIP already has its own digest.
+            write_text(release / "SHA256SUMS.txt", sumtext({win_zip: digest(release / win_zip)}))
             child(pack, stage)
             os.replace(pack, child(release / APP, stage))
         if args.check_only:

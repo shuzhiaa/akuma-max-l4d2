@@ -4,6 +4,7 @@ Sources: https://partner.steamgames.com/doc/webapi/ISteamRemoteStorage
          https://partner.steamgames.com/doc/webapi/IPublishedFileService#QueryFiles
          https://partner.steamgames.com/doc/webapi_overview/auth
          https://partner.steamgames.com/doc/features/workshop/implementation
+         https://steamcommunity.com/workshop/browse/?appid=550&l=english
 """
 from __future__ import annotations
 
@@ -25,6 +26,18 @@ _DETAILS = _API + "/ISteamRemoteStorage/GetPublishedFileDetails/v1/"
 _COLLECTION = _API + "/ISteamRemoteStorage/GetCollectionDetails/v1/"
 _SEARCH = _API + "/IPublishedFileService/QueryFiles/v1/"
 _WEB = "https://steamcommunity.com"
+# Deliberate subset of the actual L4D2 Workshop facets (English values; Chinese help text).
+# The stand-alone library's finer archive-content taxonomy is never used for a Steam query.
+STEAM_TAGS = {
+    "Campaigns": "战役", "Survivors": "幸存者", "Weapons": "武器", "Items": "物品",
+    "Sounds": "声音", "Scripts": "脚本", "UI": "界面", "Miscellaneous": "杂项",
+    "Models": "模型", "Textures": "贴图",
+}
+SORTS = {"default": "默认（关键词相关度／本周热门）", "recent": "最新发布",
+         "updated": "最近更新", "subscribers": "累计订阅人数"}
+_SORT_ARGS = {"recent": ("mostrecent", 1), "updated": ("lastupdated", 21),
+              "subscribers": ("totaluniquesubscribers", 9)}
+_ZH_CN = 6  # official Steam Community page with l=schinese reports ELanguage 6
 _BATCH = 25
 _MAX_CHILDREN = 1000
 _SEARCH_LIMIT = 30
@@ -94,6 +107,11 @@ def item_url(item_id: str) -> str:
     return _WEB + "/sharedfiles/filedetails/?id=" + normalize_item_id(item_id)
 
 
+def chinese_item_url(item_id: str) -> str:
+    """Request the official Chinese page; Steam may still show the author's original text."""
+    return item_url(item_id) + "&l=schinese"
+
+
 def steam_client_url(item_id: str) -> str:
     """Navigation only. Steam must handle steam://; the user chooses whether to subscribe."""
     return "steam://url/CommunityFilePage/" + normalize_item_id(item_id)
@@ -108,12 +126,29 @@ def _query_text(query: str) -> str:
     return query
 
 
-def browse_url(query: str = "", collections: bool = False) -> str:
-    """Official website search. This does not need an account or Web API key."""
+def _filters(collections: bool, tag: str, sort: str) -> None:
+    if not isinstance(tag, str) or (tag and tag not in STEAM_TAGS):
+        raise WorkshopInputError("请选择列表中的 Steam 官方标签；精细分类仅用于本地 MOD 库。")
+    if collections and tag:
+        raise WorkshopInputError("合集搜索不按其中成员的标签筛选，请先选「全部」标签。")
+    if not isinstance(sort, str) or sort not in SORTS:
+        raise WorkshopInputError("请选择受支持的 Steam 排序。")
+
+
+def browse_url(query: str = "", collections: bool = False, *, tag: str = "", sort: str = "default") -> str:
+    """Official website search. No key. Tag matches a Steam facet, never a guessed keyword."""
     query = _query_text(query)
-    params = {"appid": str(APP_ID), "section": "collections" if collections else "readytouseitems"}
+    _filters(collections, tag, sort)
+    params = {"appid": str(APP_ID), "section": "collections" if collections else "readytouseitems",
+              "l": "schinese"}
     if query:
-        params.update(searchtext=query, browsesort="textsearch")
+        params["searchtext"] = query
+    if sort != "default":
+        params["browsesort"] = _SORT_ARGS[sort][0]
+    elif query:
+        params["browsesort"] = "textsearch"
+    if tag:
+        params["requiredtags[]"] = tag
     return _WEB + "/workshop/browse/?" + urlencode(params)
 
 
@@ -249,6 +284,29 @@ def _rows(response: dict, field: str) -> list[dict]:
     return rows
 
 
+def _public_text(value: object) -> str:
+    """Keep Steam wording, paragraphs, punctuation and BBCode; no markup is executed."""
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise _bad_reply()
+    # Do not present nonprintable control bytes or isolated surrogate code points to Tk.
+    return "".join(c if c in "\n\r\t" or unicodedata.category(c) not in ("Cc", "Cs") else " " for c in value)
+
+
+def _tags(row: dict) -> list[str]:
+    raw = row.get("tags", [])
+    if not isinstance(raw, list):
+        raise _bad_reply()
+    found = {}
+    for entry in raw:
+        if isinstance(entry, dict) and isinstance(entry.get("tag"), str):
+            value = _public_text(entry["tag"])
+            if value and len(value) <= 256:
+                found[value] = None
+    return list(found)
+
+
 def _details(ids: list[str], deadline: float, *, strict: bool = False) -> list[dict]:
     """Hydrate only requested IDs, in request order; never use a URL from the response."""
     result = []
@@ -277,21 +335,27 @@ def _details(ids: list[str], deadline: float, *, strict: bool = False) -> list[d
                 if strict:
                     raise WorkshopError(f"此项目的 App ID 是 {app}，不属于求生之路 2（550）。")
                 continue
-            if "visibility" in row and _as_number(row["visibility"]) not in (0, 3):
+            # 0 = publicly listed; 3 = unlisted/link-only. Missing is unknown, not public.
+            visibility = _as_number(row.get("visibility"))
+            if "visibility" in row and visibility not in (0, 3):
                 if strict:
                     raise WorkshopError("此项目不是公开或可通过链接查看的工坊项目。")
                 continue
             title = row.get("title")
             if not isinstance(title, str):
                 raise _bad_reply()
-            title = "".join(c if unicodedata.category(c) not in ("Cc", "Cs") else " " for c in title)
-            title = " ".join(title.split())[:256] or f"Steam 项目 {ident}"
-            result.append({"id": ident, "title": title, "app_id": app, "url": item_url(ident)})
+            original = _public_text(title)
+            label = " ".join(original.split())[:256] or f"Steam 项目 {ident}"
+            description = _public_text(row.get("description"))
+            result.append({"id": ident, "title": label, "original_title": original,
+                           "description": description, "app_id": app, "url": item_url(ident),
+                           "visibility": visibility,
+                           "tags": _tags(row), "steam_title_zh": "", "steam_description_zh": ""})
     return result
 
 
 def get_item(item_id: str) -> dict:
-    """Return one L4D2 entry: id (str), title (str), app_id (int), official url (str)."""
+    """Return the anonymous Steam record, including original wording and actual returned tags."""
     return _details([normalize_item_id(item_id)], monotonic() + 12, strict=True)[0]
 
 
@@ -325,21 +389,28 @@ def get_collection(item_id: str) -> list[dict]:
     return _details(sorted(members, key=members.get), deadline)
 
 
-def search_items(query: str, collections: bool = False) -> list[dict]:
+def search_items(query: str, collections: bool = False, *, tag: str = "", sort: str = "default") -> list[dict]:
     """First page (up to 30); requires the user's own Steam Web API user key in KEY_ENV.
 
     No saved keys or publisher credentials. Only QueryFiles receives the key, over TLS
     in a non-redirected header; the public details requests intentionally receive none.
     """
     query = _query_text(query)
+    _filters(collections, tag, sort)
     key = os.environ.get(KEY_ENV, "").strip()
     if not key:
         raise WorkshopError(f"应用内搜索需要你自己的 Steam Web API 用户密钥（环境变量 {KEY_ENV}）。网页搜索免密钥。")
     if not re.fullmatch(r"[!-~]{1,128}", key):
         raise WorkshopError("个人 Web API 密钥格式无效。请检查配置，或改用网页搜索。")
-    options = {"query_type": 12 if query else 0, "page": 1, "cursor": "*",
+    ranking = (12 if query else 3) if sort == "default" else _SORT_ARGS[sort][1]
+    options = {"query_type": ranking, "page": 1, "cursor": "*", "language": _ZH_CN,
                "numperpage": _SEARCH_LIMIT, "appid": APP_ID, "filetype": 1 if collections else 0,
-               "search_text": query, "ids_only": True}
+               "search_text": query, "ids_only": False, "return_short_description": False}
+    if ranking == 3:
+        options["days"] = 7
+    if tag:
+        options["requiredtags"] = [tag]
+        options["match_all_tags"] = True
     deadline = monotonic() + 25
     reply = _request(_SEARCH, {"input_json": json.dumps(options, ensure_ascii=False)}, deadline, key=key)
     if "publishedfiledetails" not in reply and _as_number(reply.get("total")) == 0:
@@ -347,13 +418,26 @@ def search_items(query: str, collections: bool = False) -> list[dict]:
     rows = _rows(reply, "publishedfiledetails")
     if len(rows) > _SEARCH_LIMIT:
         raise _bad_reply()
-    ids = []
+    localized = {}
     for row in rows:
         if "result" in row and not _check_status(row, allow_hidden=True):
             continue
         ident = _digits(row.get("publishedfileid"))
         if not ident:
             raise _bad_reply()
-        if ident not in ids:
-            ids.append(ident)
-    return _details(ids, deadline)
+        if ident not in localized:
+            localized[ident] = row
+    originals = _details(list(localized), deadline)
+    for item in originals:
+        row = localized[item["id"]]
+        # A locale request can fall back. Do not assert authorship or infer a language
+        # from a title. Show separate Steam-returned alternatives only when distinct.
+        # Requested language or differing words alone do not establish provenance.
+        if _as_number(row.get("language")) != _ZH_CN:
+            continue
+        for src, default, out in (("title", "original_title", "steam_title_zh"),
+                                  ("file_description", "description", "steam_description_zh")):
+            alternate = _public_text(row.get(src))
+            if alternate.strip() and alternate.strip() != item[default].strip():
+                item[out] = alternate
+    return originals

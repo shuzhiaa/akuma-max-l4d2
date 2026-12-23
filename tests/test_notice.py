@@ -1,6 +1,7 @@
 """Release notes are local UI, never a service request or a blocking smoke prompt."""
 from __future__ import annotations
 
+import gc
 import tempfile
 import time
 import tkinter as tk
@@ -17,6 +18,8 @@ from akuma_max.ui import Workspace
 
 class NoticeTests(unittest.TestCase):
     def setUp(self):
+        gc.collect()
+        self.addCleanup(gc.collect)
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.profile = Path(self.temp.name)/"profile"
@@ -185,5 +188,5 @@ class NoticeTests(unittest.TestCase):
             report=smoke(self.profile)
         self.assertTrue(report["ok"])
         self.assertEqual(report["network_requests"],0)
-        self.assertEqual(len(report["pages"]),6)
+        self.assertEqual(len(report["pages"]),8)
         self.assertFalse(self.profile.exists())
