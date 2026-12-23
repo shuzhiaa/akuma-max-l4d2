@@ -1,63 +1,106 @@
 # Akuma Max · 求生之路 2 工具箱
 
-**作者：树枝哥A（B站）**。一个给《求生之路 2》玩家和模组作者用的独立 Windows 工具。想挑房间，就按人数和屏蔽词过滤；想整理本地模组，就看它实际包含哪些资源。**创意工坊用 Steam 的标签，本地分类看包内证据**，两者不会混用。首次启动不扫描游戏目录、不发网络请求、不需要账号。
+Akuma Max 是面向 Windows 的《求生之路 2》（Left 4 Dead 2）社区工具，提供服务器查询、Steam 创意工坊浏览、本地模组分类和章节预览图管理。程序启动时不需要登录，不连接网络，也不扫描游戏目录。
 
-Windows 便携版请**完整解压 ZIP** 到可写目录，保留 `_internal` 和许可文件，再双击 `AkumaMax.exe`；只复制 EXE 不能运行。下面的蓝字直达本版 [GitHub Releases](https://github.com/shuzhiaa/akuma-max-l4d2/releases) 资产。它是浏览器下载，不是静默安装；已安装的用户也可从「更新与连接」下载并校验。
+**当前版本：** 0.2.0　·　**平台：** Windows x64　·　**作者：树枝哥A（B站）**
 
-[一键下载 Windows 版（解压即用）](https://github.com/shuzhiaa/akuma-max-l4d2/releases/download/v0.2.0/AkumaMax-0.2.0-Windows-x64.zip)
+[一键下载 Windows 版（解压即用）](https://github.com/shuzhiaa/akuma-max-l4d2/releases/download/v0.2.0/AkumaMax-0.2.0-Windows-x64.zip) · [版本记录](https://github.com/shuzhiaa/akuma-max-l4d2/releases)
 
-![全新配置启动时的真实界面，无示例房间](docs/workspace.png)
+![Akuma Max 主界面](docs/workspace.png)
 
-## 工坊、本地分类与中文辅助
+## 运行便携版
 
-- **创意工坊**：可在 [Steam 官方工坊](https://steamcommunity.com/workshop/browse/?appid=550) 按关键字、标签和排序浏览。应用只列十个已经核实可用的 Steam 筛选：Campaigns、Survivors、Weapons、Items、Sounds、Scripts、UI、Miscellaneous、Models、Textures。它们是官方筛选的一个子集，并不代表全部。合集不假设其成员也符合某标签。应用内关键字搜索需要自己的 `STEAM_WEB_API_KEY`，按 ID 或官方链接读公开物品/可访问合集不需要密钥。订阅、安装和 Workshop 下载由官方 Steam 客户端完成。
-- **中文辅助**：详情始终保留原文。若 Steam 回包明确标作简体中文、且与原字段不同，就并列展示；否则明确说明未提供。本机术语提示只查离线词表，不冒充完整翻译。可选 DeepL 只接受 Steam 明确标记为**公开**的本游戏条目。每次都先列出接收方、字段和字符数；确认后才发该条目的原始标题和说明。链接可见、未知可见性和本地模组不会发送。译文留在本次会话，不会覆盖原文。
-- **本地模组**：选安装根目录或其 `left4dead2` 内容目录，再点「只读扫描」。工具识别 VPK 目录索引和松散附加包中的实际路径：一个包可以同时包含「角色 · 尼克」「声音 · 音乐」等资源。打开「分类依据与原路径」查看每类的证据；目录损坏、未完整读取或未命中时会注明，不按标题猜。筛选只使用本次扫描结果。文件夹只读，VPK 也仅在存在唯一、可安全写入的启用记录时允许切换。
+1. 下载 Windows x64 便携包，将 ZIP **完整解压**至可写目录。
+2. 保留 `AkumaMax.exe` 同级的 `_internal` 目录及许可文件，双击 `AkumaMax.exe` 启动。无需另行安装 Python。
+3. 首次启动时请阅读使用须知。关闭后，可在侧栏「关于与使用须知」中重新查看。
 
-![创意工坊：官方标签与排序，空列表不会填充虚构作品](docs/workshop.png)
+下载链接仅用于获取便携包，不会自动安装或运行。通过浏览器下载时，可使用 [SHA256SUMS.txt](https://github.com/shuzhiaa/akuma-max-l4d2/releases/download/v0.2.0/SHA256SUMS.txt) 核对文件。校验值用于确认文件与本次发行一致，不等同于发布者签名。
 
-## 其余页面
+## 功能说明
 
-| 页面 | 用途和边界 |
+### 服务器查询
+
+「载入房间」从 [srcdslist 社区目录](https://srcdslist.com/api) 读取服务器快照。可按人数筛选，并用屏蔽词匹配服务器名称、地图及标签。该筛选可排除符合规则的 RPG 房间，但不能识别全部 RPG 服务器。
+
+该目录并非 Valve 官方的完整服务器列表，快照通常约五分钟更新一次；服务器报告的人数可能包含机器人。「查询所选」测量本机至所选查询端口的往返时间，不代表持续的游戏内延迟。查询端口可能与连接端口不同；Steam「同 IP」查询仅适用于指定的公网 IPv4 地址。
+
+### 创意工坊与中文内容
+
+[Steam 创意工坊](https://steamcommunity.com/workshop/browse/?appid=550) 支持关键词、标签和排序浏览。Akuma Max 采用其中 10 个筛选标签：Campaigns、Survivors、Weapons、Items、Sounds、Scripts、UI、Miscellaneous、Models、Textures。合集的标签不视为各成员的标签。应用内关键词搜索需要用户自行配置 `STEAM_WEB_API_KEY`；按物品 ID 或官方链接读取公开物品、可访问的合集，无需密钥。订阅、下载和安装由 Steam 客户端处理。
+
+作品详情始终保留原文，并分别注明中文内容的来源：
+
+| 来源 | 显示或使用条件 |
 | --- | --- |
-| **服务器** | 「载入房间」读取 [srcdslist 社区目录](https://srcdslist.com/api) 的有限快照，不是 Valve 官方或全量列表。人数、屏蔽词可在本机筛选；关键词匹配名称、地图和标签，不保证找出所有 RPG 房。点击「查询所选」才测该服的往返延迟；查询端口与入服端口可能不同，连接前会说明。Steam 的「同 IP」只查指定公网 IPv4。 |
-| **关卡图片** | 识别实际存在且支持的 256 × 128 章节预览，对比自己的 RGB/RGBA 非交错 PNG；确认后独立生成可还原的 VPK，不覆盖游戏原包。 |
-| **实用资源** | 按玩家配置参考、帧时间测量、模组制作、专服管理分别收录近期活跃项目。可查看适用场景、许可证、核查日期与具体维护证据，再前往原项目；不下载配置、不执行脚本、不拉取镜像。 |
-| **操作队列** | 查看本次会话所发起的查询、扫描、修改及失败原因。等待任务可取消；更新操作支持停止。已经提交的本地修改不能强行中断；Steam 自己的下载不在这里。 |
-| **更新与连接** | 手动检查**本仓库**稳定版，或者诊断 GitHub 的官方发布页、API、可用下载端点（若未发布则显示未测试）。选择保存目录并确认后，将 ZIP 与 GitHub 提供的 SHA-256 或同版校验清单核对。没有可信摘要、内容不符或文件重名不交付；不自动解压、安装或运行。 |
-| **外观设置** | 默认深灰纯色；可预览本机 PNG，再决定保存或恢复纯色。图片不上传、不复制。 |
+| Steam 简体中文 | 仅在 Steam 明确标注简体中文、且相应字段与原文不同时并列显示。 |
+| 本地术语提示 | 从离线词表检索相关词条，不提供整段翻译。 |
+| 可选 DeepL 翻译 | 仅限 Steam 明确标为公开的本游戏作品。每次请求前显示接收方、字段和字符数，经确认后才发送该条目的原始标题和说明。译文仅保留在当前会话。不发送仅凭链接可见、可见性未知的条目或本地模组内容。 |
 
-目录快照通常约五分钟更新，社区口径与游戏服自报人数（可能含机器人）不同；实测延迟不是游戏内持续延迟。**修改模组或章节图之前请退出游戏**，核对确认框的目标和备份清单。附加包加载顺序可能影响游戏内显示；若需还原，在对应页面选本工具的备份清单。
+![创意工坊的标签、排序和作品列表](docs/workshop.png)
 
-![更新与连接：检查、诊断和下载分别由用户发起](docs/updates.png)
+### 本地模组与关卡图片
 
-### 收录了哪些近期资源？
+- **模组分类：** 选择游戏安装目录或其 `left4dead2` 内容目录，执行「只读扫描」。程序依据 VPK 索引或文件夹形式附加包的实际资源路径分类；单个包可同时归入角色、声音等多个类别。在「分类依据与原路径」中可查看命中路径。未匹配、内容损坏或读取不完整时，界面会注明状态，不依据包名推断。筛选仅作用于本次扫描结果。
+- **启用与停用：** 文件夹形式的附加包只读。对于 VPK，只有找到唯一且可安全写入的启用记录时才允许切换。
+- **章节预览图：** 可查看受支持的现有章节图，并使用有权使用的 256 × 128 像素、8 位 RGB/RGBA 非交错 PNG 生成独立的替换 VPK。该操作不覆盖游戏原包；附加包加载顺序可能影响实际显示。
 
-截至 **2026-12-23**，下列项目在过去六个月有可核实的发布或维护提交；不是根据一次星数截图推断增长。这里的许可仅描述上游，不会因为被收录而改为本项目的 MIT。以下链接是上游活动证据，不会由应用自动打开。
+**修改或还原前请退出游戏，核对确认框中的目标，并保留本次操作的备份清单。** 还原时在对应页面选择本工具生成的清单。清单可能包含本机路径，请勿公开上传。
 
-| 项目 | 适用对象 | 近期证据 · 许可 |
-| --- | --- | --- |
-| Ultimate Config for L4D2 | 玩家比对配置；直接套用可能覆盖键位，先备份，不保证提帧 | [07-23 键位修正](https://github.com/theletterjwithadot/Ultimate-Config-for-L4D2/commit/4c4d7770f554d51dcc82bce501087bb2eca733d6) · CC0-1.0 |
-| Intel PresentMon | Windows 玩家测量同一场景的帧时间；不是优化包 | [12-04 · v2.6.1](https://github.com/GameTechDev/PresentMon/releases/tag/v2.6.1) · MIT |
-| VPKEdit | 模组作者查看自己有权使用的 VPK 副本 | [09-15 目录树改进](https://github.com/craftablescience/VPKEdit/commit/23967889a0e53290262e6e12637dcc099f83ed84) · MIT |
-| LinuxGSM | Linux 服主管理 L4D2 专服，不提升 Windows 客户端帧率 | [11-08 · v26.6.0](https://github.com/GameServerManagers/LinuxGSM/releases/tag/v26.6.0) · 自身代码 MIT；部分美术 CC BY-SA |
-| GameDig | 服主读取已知、获准管理的游戏服状态 | [11-16 依赖维护](https://github.com/gamedig/node-gamedig/commit/22e455f393583c44e977e07d4a1d368bf50d3413) · MIT |
-| L4D2 Server Docker Compose | 有 Docker 经验的合作专服服主 | [11-14 · v1.5.1](https://github.com/heyvaldemar/l4d2-server-docker-compose/releases/tag/v1.5.1) · 项目文件 MIT，不代表镜像中所有软件 |
+### 更新、队列与外观
 
-![离线显示的资源目录：用途、许可证与活动证据](docs/resources.png)
+| 页面 | 功能与限制 |
+| --- | --- |
+| 更新与连接 | 手动检查本仓库的稳定发行版，检测 GitHub 发布页、API 及可用下载端点；没有对应附件时标记为未测试。选择保存目录并确认后，程序依据 GitHub 提供的 SHA-256 或同版校验清单核验 ZIP。缺少可信校验值或校验失败时，不保存为成品；不覆盖同名文件，不自动解压、安装或运行。 |
+| 操作队列 | 显示当前会话的查询、扫描、修改任务和失败原因。尚未开始的任务可取消，更新操作可停止。已提交的本地修改不能强行中断；Steam 客户端的下载不在此队列中。 |
+| 外观设置 | 默认背景为深灰色。可预览本机 PNG，保存为自定义背景或恢复纯色。图片不会被复制或上传。 |
 
-## 运行、设置与首次使用须知
+![更新检查与连接诊断](docs/updates.png)
 
-- **源码运行**：本版验证环境是 Windows x64、CPython 3.12.10 与 Tk 8.6。双击 `start.cmd`，或运行 `python -B -m akuma_max`，没有应用运行时 PyPI 依赖。自检：`python -B -m unittest discover -s tests -v`；`python -B -m akuma_max --smoke-test` 离线构造八个真实页面。[Windows 构建与核验方法](docs/WINDOWS-BUILD.md)。
-- **可选账户配置**：不用 Steam Web API 或在线翻译就无需密钥。可选 [DeepL API](https://developers.deepl.com/docs/getting-started/auth) 使用当前进程中的 `DEEPL_AUTH_KEY`；按密钥类型选择其官方 Free/Pro 接口。`AKUMA_DEEPL_ENDPOINT` 只能指定这两种官方翻译端点。使用会消耗自己的额度，可能计费；不要向维护者提供密钥。
-- **个人数据**：偏好和备份默认在程序旁的 `user-data/`，可用 `--data-dir <本机目录>` 改位置。启动不会扫描模组或检查更新。首次提示打开不写配置，关闭时只单独记录须知修订版本，不覆盖一般设置；从侧栏「关于与使用须知」可随时再看。0.2.0 因新增可选翻译接收方和软件更新说明，会显示一次新版提示。不上传游戏文件、壁纸、备份或本地路径。备份清单可能包含个人路径，请勿分享。
-- **边界**：不内置镜像、第三方代理、私密凭据或绕过访问限制的手段，不保证 Steam、GitHub 或第三方服务在所有网络环境可用。软件与既有工具独立实现，并不承诺功能或视觉等价。章节图替换/还原使用合成安装测试，未用真实游戏安装验证实际画面；外部翻译用模拟接口测试，不使用玩家账户或收费密钥冒充实测。[模块、接口与数据流](docs/ARCHITECTURE.md)。
+## 实用资源
 
-![作者与首次使用须知](docs/first-run.png)
+以下 6 个项目在 **2026-12-23** 核查时均有近六个月内的发布或维护记录。「实用资源」仅提供用途、许可信息及上游链接，不捆绑第三方优化包，不自动下载配置、执行脚本或拉取容器镜像。
 
-## 许可与关系
+| 项目 | 用途与适用范围 | 维护记录 | 上游许可 |
+| --- | --- | --- | --- |
+| Ultimate Config for L4D2 | 游戏配置参考；套用配置可能覆盖键位，请先备份。不保证提高帧率。 | [07-23 键位修正](https://github.com/theletterjwithadot/Ultimate-Config-for-L4D2/commit/4c4d7770f554d51dcc82bce501087bb2eca733d6) | CC0-1.0 |
+| Intel PresentMon | 在 Windows 上测量和比较帧时间，不修改游戏配置。 | [12-04 发布 v2.6.1](https://github.com/GameTechDev/PresentMon/releases/tag/v2.6.1) | MIT |
+| VPKEdit | 供模组作者查看有权使用的 VPK 副本。 | [09-15 目录树改进](https://github.com/craftablescience/VPKEdit/commit/23967889a0e53290262e6e12637dcc099f83ed84) | MIT |
+| LinuxGSM | 管理 Linux 专用服务器，不适用于 Windows 客户端性能优化。 | [11-08 发布 v26.6.0](https://github.com/GameServerManagers/LinuxGSM/releases/tag/v26.6.0) | 项目代码 MIT；部分美术资源 CC BY-SA |
+| GameDig | 查询已知且获准管理的游戏服务器状态。 | [11-16 依赖维护](https://github.com/gamedig/node-gamedig/commit/22e455f393583c44e977e07d4a1d368bf50d3413) | MIT |
+| L4D2 Server Docker Compose | 供具备 Docker 使用经验的服主部署合作模式专用服务器。 | [11-14 发布 v1.5.1](https://github.com/heyvaldemar/l4d2-server-docker-compose/releases/tag/v1.5.1) | 项目文件 MIT；不涵盖镜像中的所有软件 |
 
-本仓库原创程序、测试和文档采用 [MIT](LICENSE)，© 2026 树枝哥A（shuzhiaa）。这是非官方工具，与 Valve、GitHub、DeepL 和所列外部项目没有隶属或合作关系。发行包中的 Python、Tcl/Tk、Windows 运行库等保留各自许可。游戏、工坊内容及外部项目的代码和美术不随本仓库获得再分发许可。
+![第三方资源目录及许可信息](docs/resources.png)
+
+## 配置与数据
+
+- **密钥：** 除应用内工坊关键词搜索和在线翻译外，无需配置服务密钥。可选 [DeepL API](https://developers.deepl.com/docs/getting-started/auth) 使用当前进程的 `DEEPL_AUTH_KEY`，按密钥类型选择官方 Free 或 Pro 接口；`AKUMA_DEEPL_ENDPOINT` 只接受这两种官方端点。请求计入用户自己的服务额度，可能产生费用。请勿向项目维护者提供密钥。
+- **本地存储：** 设置和备份默认位于程序旁的 `user-data/`，可通过 `--data-dir <目录>` 指定其他位置。关闭使用须知时仅记录须知修订版本，不覆盖一般设置。0.2.0 更新了翻译与软件更新说明，已有用户也会收到一次新版提示。
+- **网络访问：** 启动时不检查更新。程序不会上传游戏文件、背景图片、备份或本地路径，不内置第三方代理或下载镜像。外部服务是否可用，取决于服务状态与用户网络环境。
+
+![关于与使用须知](docs/first-run.png)
+
+## 从源码运行与验证
+
+本版在 Windows x64、CPython 3.12.10 和 Tk 8.6 环境下验证。应用运行不依赖 PyPI 包。在源码目录双击 `start.cmd`，或执行：
+
+```powershell
+python -B -m akuma_max
+```
+
+运行自动化测试和八个页面的离线启动检查：
+
+```powershell
+python -B -m unittest discover -s tests -v
+python -B -m akuma_max --smoke-test
+```
+
+章节图替换与还原使用模拟游戏目录验证，未在真实游戏中验证最终画面；在线翻译测试使用模拟响应，未使用真实账户或付费密钥。构建步骤、验证范围与数据流详见 [Windows 构建与核验方法](docs/WINDOWS-BUILD.md) 和 [模块、接口与数据流](docs/ARCHITECTURE.md)。
+
+## 许可与项目关系
+
+© 2026 树枝哥A（shuzhiaa）。本仓库原创程序、测试与文档采用 [MIT 许可证](LICENSE)。便携版所含 Python、Tcl/Tk 和 Windows 运行库等组件保留各自许可，详见[运行时许可说明](docs/RUNTIME-NOTICES.md)。本项目的 MIT 许可不适用于游戏、创意工坊作品或上述第三方项目的代码及美术资源。
+
+Akuma Max 为独立开发的非官方工具，与 Valve、GitHub、DeepL 及所列第三方项目无隶属或合作关系。
 
 ## 下载本版
 
